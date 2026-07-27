@@ -7,7 +7,7 @@
 #include <string_view>
 
 int main() {
-  if (svo::version() != std::string_view{"0.1.0"}) {
+  if (svo::version() != std::string_view{"0.2.0"}) {
     std::cerr << "unexpected version\n";
     return 1;
   }

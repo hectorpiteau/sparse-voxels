@@ -52,7 +52,7 @@ Results:
 - CPU-only C++ tests: 5/5 passed.
 - CUDA `DeviceBuffer<T>` memcheck: 0 errors.
 - Python tests: 5 passed.
-- Python import check: reported version `0.1.0`.
+- Python import check: reported version `0.2.0`.
 - Python sdist/wheel build: passed.
 - Sphere slice example previously rendered successfully to `/tmp/sphere_slice.png`.
 

@@ -8,5 +8,5 @@ authors:
 repository-code: "https://github.com/hectorpiteau/sparse-voxels"
 url: "https://hectorpiteau.github.io/sparse-voxels/"
 license: "MIT"
-version: "0.1.0"
-date-released: "2026-07-14"
+version: "0.2.0"
+date-released: "2026-07-27"
