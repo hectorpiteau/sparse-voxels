@@ -7,6 +7,8 @@ from pathlib import Path
 
 import numpy as np
 
+import svo
+
 
 def _load_example_module():
     path = Path(__file__).resolve().parents[2] / "examples/python/reconstruct_nerf_octree.py"
@@ -68,3 +70,16 @@ def test_make_root_bounds_centers_scene() -> None:
         bounds,
         np.array([[-1.5, -1.5, -1.5], [1.5, 1.5, 1.5]], dtype=np.float32),
     )
+
+
+def test_build_leaf_tv_edges_full_grid() -> None:
+    module = _load_example_module()
+    tree = svo.Octree.full_grid(max_depth=2, leaf_depth=1)
+
+    src, dst = module.build_leaf_tv_edges(tree)
+
+    assert src.dtype == np.int64
+    assert dst.dtype == np.int64
+    assert src.shape == dst.shape
+    assert len(src) == 12
+    assert len(set(zip(src.tolist(), dst.tolist(), strict=True))) == 12

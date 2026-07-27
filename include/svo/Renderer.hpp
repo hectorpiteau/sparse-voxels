@@ -184,6 +184,31 @@ void render_volume_backward_from_intervals_cuda(
     std::size_t payload_rows,
     const RenderOptions& options = {},
     CudaStreamHandle stream = nullptr);
+
+void ray_color_consistency_loss_forward_cuda(
+    const RenderIntervalBuffer& intervals,
+    const float* color,
+    const glm::vec3* target_rgb,
+    float* loss,
+    float* total_weight,
+    std::size_t ray_count,
+    std::size_t payload_rows,
+    bool huber,
+    float huber_delta,
+    CudaStreamHandle stream = nullptr);
+
+void ray_color_consistency_loss_backward_cuda(
+    const RenderIntervalBuffer& intervals,
+    const float* color,
+    const glm::vec3* target_rgb,
+    const float* grad_loss,
+    const float* total_weight,
+    float* grad_color,
+    std::size_t ray_count,
+    std::size_t payload_rows,
+    bool huber,
+    float huber_delta,
+    CudaStreamHandle stream = nullptr);
 #endif
 
 }  // namespace svo

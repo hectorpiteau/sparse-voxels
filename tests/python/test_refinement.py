@@ -114,6 +114,46 @@ def test_refine_octree_rejects_excessive_growth() -> None:
         )
 
 
+def test_refine_octree_ranked_growth_selects_highest_scores() -> None:
+    tree = svo.Octree.full_grid(max_depth=4, leaf_depth=2)
+    sigma = np.arange(tree.num_leaves, dtype=np.float32)
+    color = np.zeros((tree.num_leaves, 3), dtype=np.float32)
+
+    result = svo.refine_octree(
+        tree,
+        sigma,
+        color,
+        split_threshold=0.5,
+        prune_threshold=-1.0,
+        leaf_scores=sigma,
+        max_leaf_growth=2.0,
+        growth_policy="ranked",
+    )
+
+    assert result.tree.num_leaves == 127
+    assert result.stats["split_candidates"] == 63
+    assert result.stats["split_leaves"] == 9
+    assert result.stats["deferred_split_leaves"] == 54
+    split_sources, child_counts = np.unique(result.new_from_old_leaf, return_counts=True)
+    np.testing.assert_array_equal(split_sources[child_counts == 8], np.arange(55, 64, dtype=np.int32))
+
+
+def test_refine_octree_rejects_invalid_growth_policy() -> None:
+    tree = svo.Octree.full_grid(max_depth=3, leaf_depth=1)
+    sigma = np.zeros(tree.num_leaves, dtype=np.float32)
+    color = np.zeros((tree.num_leaves, 3), dtype=np.float32)
+
+    with pytest.raises(ValueError, match="growth_policy"):
+        svo.refine_octree(
+            tree,
+            sigma,
+            color,
+            split_threshold=1.0,
+            prune_threshold=0.0,
+            growth_policy="invalid",
+        )
+
+
 def test_refine_octree_can_refine_repeatedly_after_canonical_reorder() -> None:
     tree = svo.Octree.full_grid(max_depth=4, leaf_depth=2)
     sigma = np.ones(tree.num_leaves, dtype=np.float32)

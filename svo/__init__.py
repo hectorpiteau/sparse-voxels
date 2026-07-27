@@ -11,7 +11,7 @@ from ._svo import BranchingMode, Camera, CameraConvention, CameraIntrinsics, Oct
 from .interpolation import sample_trilinear
 from .payload import gather_payload
 from .refinement import RefinementResult, refine_octree
-from .rendering import VolumeRenderer, render_volume
+from .rendering import VolumeRenderer, ray_color_consistency_loss, render_volume
 from .serialization import LoadedSvo, load, save
 
 __all__ = [
@@ -32,6 +32,7 @@ __all__ = [
     "save",
     "refine_octree",
     "render_volume",
+    "ray_color_consistency_loss",
     "cuda_enabled",
 ]
 

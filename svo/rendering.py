@@ -37,6 +37,83 @@ def _normalize_render_strategy(render_strategy: str) -> str:
     return strategy
 
 
+def _normalize_ray_color_loss(loss: str) -> str:
+    if not isinstance(loss, str):
+        raise TypeError("ray color loss must be a string")
+    normalized = loss.lower()
+    if normalized not in {"huber", "l2"}:
+        raise ValueError("ray color loss must be 'huber' or 'l2'")
+    return normalized
+
+
+def ray_color_consistency_loss(
+    interval_buffer: Any,
+    color: Any,
+    target_rgb: Any,
+    *,
+    loss: str = "huber",
+    huber_delta: float = 0.1,
+) -> Any:
+    """Regularize interval payload colors toward the observed ray RGB target.
+
+    ``interval_buffer`` must come from CUDA interval rendering. Gradients flow
+    only to ``color``; interval membership, alpha, transmittance, and targets are
+    treated as detached diagnostic/render state.
+    """
+
+    import torch
+
+    if not hasattr(interval_buffer, "_ray_color_consistency_loss_forward_torch"):
+        raise TypeError("interval_buffer must be a CUDA render interval buffer")
+    if not torch.is_tensor(color) or not torch.is_tensor(target_rgb):
+        raise TypeError("color and target_rgb must be Torch tensors")
+    if not color.is_cuda or not target_rgb.is_cuda:
+        raise TypeError("ray color consistency loss requires CUDA Torch tensors")
+    if color.dtype != torch.float32 or target_rgb.dtype != torch.float32:
+        raise TypeError("color and target_rgb must have dtype torch.float32")
+    if color.ndim != 2 or color.shape[-1] != 3:
+        raise ValueError("color must have shape (P, 3)")
+    if target_rgb.ndim != 2 or target_rgb.shape[-1] != 3:
+        raise ValueError("target_rgb must have shape (N, 3)")
+    normalized_loss = _normalize_ray_color_loss(loss)
+    huber_delta = float(huber_delta)
+    if not huber_delta > 0.0:
+        raise ValueError("huber_delta must be positive")
+
+    class _RayColorConsistencyFunction(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, color_tensor, target_tensor):
+            target_tensor = target_tensor.detach().contiguous()
+            color_tensor = color_tensor.contiguous()
+            value, total_weight = interval_buffer._ray_color_consistency_loss_forward_torch(
+                color_tensor,
+                target_tensor,
+                normalized_loss,
+                huber_delta,
+            )
+            ctx.interval_buffer = interval_buffer
+            ctx.loss_name = normalized_loss
+            ctx.huber_delta = huber_delta
+            ctx.save_for_backward(color_tensor, target_tensor, total_weight)
+            return value
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            color_tensor, target_tensor, total_weight = ctx.saved_tensors
+            grad_color = ctx.interval_buffer._ray_color_consistency_loss_backward_torch(
+                color_tensor,
+                target_tensor,
+                grad_output.contiguous(),
+                total_weight,
+                ctx.loss_name,
+                ctx.huber_delta,
+            )
+            ctx.interval_buffer = None
+            return grad_color, None
+
+    return _RayColorConsistencyFunction.apply(color, target_rgb)
+
+
 class _RenderVolumeFunction:
     @staticmethod
     def apply(

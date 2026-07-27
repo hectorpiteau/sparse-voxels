@@ -76,6 +76,7 @@ def _build_refined_specs(
     min_depth: int,
     max_depth: int,
     max_leaf_growth: float,
+    growth_policy: str,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[int, list[int]], dict[str, int]]:
     coord_min, depths, _payload_indices = tree.leaf_specs
     coord_min = np.asarray(coord_min, dtype=np.int32)
@@ -94,9 +95,25 @@ def _build_refined_specs(
         raise ValueError("merge_threshold must be finite when provided")
     if max_leaf_growth <= 0.0 or not np.isfinite(max_leaf_growth):
         raise ValueError("max_leaf_growth must be finite and positive")
+    if growth_policy not in {"error", "ranked"}:
+        raise ValueError("growth_policy must be 'error' or 'ranked'")
 
-    split = (scores >= float(split_threshold)) & (depths < max_depth)
-    prune = (scores <= float(prune_threshold)) & (depths >= min_depth) & ~split
+    split_candidates = (scores >= float(split_threshold)) & (depths < max_depth)
+    prune = (scores <= float(prune_threshold)) & (depths >= min_depth) & ~split_candidates
+    split = split_candidates.copy()
+    split_candidate_count = int(np.count_nonzero(split_candidates))
+    deferred_split_count = 0
+
+    if growth_policy == "ranked" and split_candidate_count > 0:
+        max_new_count = int(np.ceil(old_count * float(max_leaf_growth)))
+        retained_without_splits = old_count - int(np.count_nonzero(prune))
+        split_budget = max(0, (max_new_count - retained_without_splits) // 7)
+        if split_candidate_count > split_budget:
+            candidate_indices = np.flatnonzero(split_candidates)
+            ranked_indices = candidate_indices[np.argsort(-scores[candidate_indices], kind="stable")]
+            split.fill(False)
+            split[ranked_indices[:split_budget]] = True
+            deferred_split_count = split_candidate_count - split_budget
 
     merge_groups: dict[tuple[int, int, int, int], list[int]] = {}
     if merge_threshold is not None:
@@ -195,7 +212,9 @@ def _build_refined_specs(
     stats = {
         "old_leaves": old_count,
         "new_leaves": new_count,
+        "split_candidates": split_candidate_count,
         "split_leaves": split_count,
+        "deferred_split_leaves": deferred_split_count,
         "pruned_leaves": prune_count,
         "merged_groups": merge_count,
     }
@@ -309,8 +328,14 @@ def refine_octree(
     max_depth: int | None = None,
     leaf_scores: Any | None = None,
     max_leaf_growth: float = 2.0,
+    growth_policy: str = "error",
 ) -> RefinementResult:
-    """Rebuild an adaptive octree from split/prune/merge leaf decisions."""
+    """Rebuild an adaptive octree from split/prune/merge leaf decisions.
+
+    ``growth_policy="error"`` rejects a rebuild that exceeds
+    ``max_leaf_growth``. ``growth_policy="ranked"`` defers the lowest-scoring
+    split candidates until the selected splits fit the same limit.
+    """
 
     if getattr(tree_or_cuda_tree, "branching", None) != "octree8":
         raise NotImplementedError("adaptive refinement currently supports only octree8 trees")
@@ -357,6 +382,7 @@ def refine_octree(
         min_depth=int(min_depth),
         max_depth=target_max_depth,
         max_leaf_growth=float(max_leaf_growth),
+        growth_policy=growth_policy,
     )
 
     cpu_tree = tree_or_cuda_tree.to("cpu") if hasattr(tree_or_cuda_tree, "_render_volume_torch") else tree_or_cuda_tree

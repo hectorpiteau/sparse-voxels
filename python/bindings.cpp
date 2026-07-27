@@ -2020,6 +2020,7 @@ class CudaOctreeOwner {
     return py::make_tuple(grad_sigma, grad_color);
   }
 
+
  private:
   void validate_payload_rows(std::size_t payload_rows) const {
     for (std::uint32_t payload_index : host_octree_.leaf_payload_indices()) {
@@ -2480,7 +2481,157 @@ keep octree topology resident on the GPU.
   py::class_<svo::RenderIntervalBuffer, std::shared_ptr<svo::RenderIntervalBuffer>>(
       module,
       "_RenderIntervalBuffer",
-      "Internal CUDA render interval workspace.");
+      "Internal CUDA render interval workspace.")
+      .def_property_readonly("ray_count", [](const svo::RenderIntervalBuffer& buffer) { return buffer.ray_count; })
+      .def_property_readonly("interval_count", [](const svo::RenderIntervalBuffer& buffer) { return buffer.interval_count; })
+      .def(
+          "counts_cpu",
+          [](const svo::RenderIntervalBuffer& buffer) {
+            std::vector<std::uint32_t> counts = buffer.counts.to_host();
+            if (counts.size() > buffer.ray_count) {
+              counts.resize(buffer.ray_count);
+            }
+            py::array_t<std::uint32_t> output(static_cast<py::ssize_t>(counts.size()));
+            if (!counts.empty()) {
+              std::memcpy(output.mutable_data(), counts.data(), counts.size() * sizeof(std::uint32_t));
+            }
+            return output;
+          },
+          "Return per-ray interval counts as a CPU NumPy array for diagnostics.")
+      .def(
+          "alpha_cpu",
+          [](const svo::RenderIntervalBuffer& buffer) {
+            std::vector<float> alpha = buffer.alpha.to_host();
+            py::array_t<float> output(static_cast<py::ssize_t>(alpha.size()));
+            if (!alpha.empty()) {
+              std::memcpy(output.mutable_data(), alpha.data(), alpha.size() * sizeof(float));
+            }
+            return output;
+          },
+          "Return per-interval alpha values from the last interval forward pass for diagnostics.")
+      .def(
+          "_ray_color_consistency_loss_forward_torch",
+          [](const svo::RenderIntervalBuffer& buffer,
+             py::object color,
+             py::object target_rgb,
+             const std::string& loss_name,
+             double huber_delta) {
+            py::object torch = import_torch();
+            const int device_index = torch_tensor_device_index(torch, color);
+            check_torch_float32_tensor(torch, color, "color", device_index);
+            check_torch_float32_tensor(torch, target_rgb, "target_rgb", device_index);
+            const bool huber = loss_name == "huber";
+            if (!huber && loss_name != "l2") {
+              throw py::value_error("ray color consistency loss must be 'huber' or 'l2'");
+            }
+            if (!std::isfinite(huber_delta) || huber_delta <= 0.0) {
+              throw py::value_error("huber_delta must be finite and positive");
+            }
+            const std::vector<py::ssize_t> color_shape = torch_shape(color);
+            if (color_shape.size() != 2 || color_shape[1] != 3 || color_shape[0] < 0) {
+              throw py::value_error("color must have shape (P, 3)");
+            }
+            const std::vector<py::ssize_t> target_shape = torch_shape(target_rgb);
+            if (target_shape.size() != 2 || target_shape[1] != 3 || target_shape[0] < 0) {
+              throw py::value_error("target_rgb must have shape (N, 3)");
+            }
+            const std::size_t ray_count = static_cast<std::size_t>(target_shape[0]);
+            const std::size_t payload_rows = static_cast<std::size_t>(color_shape[0]);
+            py::object device = color.attr("device");
+            py::object loss = torch_empty_like_device(torch, py::tuple(), torch.attr("float32"), device);
+            py::object total_weight = torch_empty_like_device(torch, py::tuple(), torch.attr("float32"), device);
+            const auto* color_data = reinterpret_cast<const float*>(torch_data_ptr(color));
+            const auto* target_data = reinterpret_cast<const glm::vec3*>(torch_data_ptr(target_rgb));
+            auto* loss_data = reinterpret_cast<float*>(torch_data_ptr(loss));
+            auto* total_weight_data = reinterpret_cast<float*>(torch_data_ptr(total_weight));
+            svo::CudaStreamHandle stream = torch_current_stream(torch, color);
+            CudaDeviceGuard guard(device_index);
+            {
+              py::gil_scoped_release release;
+              svo::ray_color_consistency_loss_forward_cuda(
+                  buffer,
+                  color_data,
+                  target_data,
+                  loss_data,
+                  total_weight_data,
+                  ray_count,
+                  payload_rows,
+                  huber,
+                  static_cast<float>(huber_delta),
+                  stream);
+            }
+            return py::make_tuple(loss, total_weight);
+          },
+          py::arg("color"),
+          py::arg("target_rgb"),
+          py::arg("loss_name") = "huber",
+          py::arg("huber_delta") = 0.1)
+      .def(
+          "_ray_color_consistency_loss_backward_torch",
+          [](const svo::RenderIntervalBuffer& buffer,
+             py::object color,
+             py::object target_rgb,
+             py::object grad_loss,
+             py::object total_weight,
+             const std::string& loss_name,
+             double huber_delta) {
+            py::object torch = import_torch();
+            const int device_index = torch_tensor_device_index(torch, color);
+            check_torch_float32_tensor(torch, color, "color", device_index);
+            check_torch_float32_tensor(torch, target_rgb, "target_rgb", device_index);
+            check_torch_float32_tensor(torch, grad_loss, "grad_loss", device_index);
+            check_torch_float32_tensor(torch, total_weight, "total_weight", device_index);
+            const bool huber = loss_name == "huber";
+            if (!huber && loss_name != "l2") {
+              throw py::value_error("ray color consistency loss must be 'huber' or 'l2'");
+            }
+            if (!std::isfinite(huber_delta) || huber_delta <= 0.0) {
+              throw py::value_error("huber_delta must be finite and positive");
+            }
+            const std::vector<py::ssize_t> color_shape = torch_shape(color);
+            if (color_shape.size() != 2 || color_shape[1] != 3 || color_shape[0] < 0) {
+              throw py::value_error("color must have shape (P, 3)");
+            }
+            const std::vector<py::ssize_t> target_shape = torch_shape(target_rgb);
+            if (target_shape.size() != 2 || target_shape[1] != 3 || target_shape[0] < 0) {
+              throw py::value_error("target_rgb must have shape (N, 3)");
+            }
+            if (!torch_shape(grad_loss).empty() || !torch_shape(total_weight).empty()) {
+              throw py::value_error("grad_loss and total_weight must be scalar tensors");
+            }
+            const std::size_t ray_count = static_cast<std::size_t>(target_shape[0]);
+            const std::size_t payload_rows = static_cast<std::size_t>(color_shape[0]);
+            py::object grad_color = torch.attr("zeros_like")(color);
+            const auto* color_data = reinterpret_cast<const float*>(torch_data_ptr(color));
+            const auto* target_data = reinterpret_cast<const glm::vec3*>(torch_data_ptr(target_rgb));
+            const auto* grad_loss_data = reinterpret_cast<const float*>(torch_data_ptr(grad_loss));
+            const auto* total_weight_data = reinterpret_cast<const float*>(torch_data_ptr(total_weight));
+            auto* grad_color_data = reinterpret_cast<float*>(torch_data_ptr(grad_color));
+            svo::CudaStreamHandle stream = torch_current_stream(torch, color);
+            CudaDeviceGuard guard(device_index);
+            {
+              py::gil_scoped_release release;
+              svo::ray_color_consistency_loss_backward_cuda(
+                  buffer,
+                  color_data,
+                  target_data,
+                  grad_loss_data,
+                  total_weight_data,
+                  grad_color_data,
+                  ray_count,
+                  payload_rows,
+                  huber,
+                  static_cast<float>(huber_delta),
+                  stream);
+            }
+            return grad_color;
+          },
+          py::arg("color"),
+          py::arg("target_rgb"),
+          py::arg("grad_loss"),
+          py::arg("total_weight"),
+          py::arg("loss_name") = "huber",
+          py::arg("huber_delta") = 0.1);
 
   py::class_<CudaOctreeOwner>(module, "CudaOctree", "CUDA-owned sparse voxel octree.")
       .def(

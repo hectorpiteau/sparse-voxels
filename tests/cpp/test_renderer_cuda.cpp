@@ -780,6 +780,91 @@ void test_interval_backward_before_forward_fails_clearly() {
 }
 
 
+void test_ray_color_consistency_uses_opacity_weights() {
+  svo::BuildOptions build_options;
+  build_options.max_depth = 1;
+  const svo::Octree octree = svo::Octree::from_voxels_cpu({{0, 0, 0}, {1, 0, 0}}, build_options);
+  const std::vector<glm::vec3> origins{{-1.0f, 0.25f, 0.25f}};
+  const std::vector<glm::vec3> directions{{1.0f, 0.0f, 0.0f}};
+  const std::vector<float> sigma{0.25f, 2.0f};
+  const std::vector<float> color{0.2f, 0.0f, 0.0f, 0.8f, 0.0f, 0.0f};
+  const std::vector<glm::vec3> target_rgb{{0.0f, 0.0f, 0.0f}};
+
+  auto device_nodes = svo::DeviceBuffer<svo::NodeDescriptor>::from_host(octree.nodes(), svo::Device::CUDA);
+  auto device_payload_indices =
+      svo::DeviceBuffer<std::uint32_t>::from_host(octree.leaf_payload_indices(), svo::Device::CUDA);
+  auto device_origins = svo::DeviceBuffer<glm::vec3>::from_host(origins, svo::Device::CUDA);
+  auto device_directions = svo::DeviceBuffer<glm::vec3>::from_host(directions, svo::Device::CUDA);
+  auto device_sigma = svo::DeviceBuffer<float>::from_host(sigma, svo::Device::CUDA);
+  auto device_color = svo::DeviceBuffer<float>::from_host(color, svo::Device::CUDA);
+  auto device_target_rgb = svo::DeviceBuffer<glm::vec3>::from_host(target_rgb, svo::Device::CUDA);
+  auto device_grad_loss = svo::DeviceBuffer<float>::from_host({1.0f}, svo::Device::CUDA);
+  auto device_grad_color =
+      svo::DeviceBuffer<float>::from_host(std::vector<float>(color.size(), 0.0f), svo::Device::CUDA);
+  svo::DeviceBuffer<glm::vec3> device_rgb(origins.size(), svo::Device::CUDA);
+  svo::DeviceBuffer<float> device_depth(origins.size(), svo::Device::CUDA);
+  svo::DeviceBuffer<float> device_opacity(origins.size(), svo::Device::CUDA);
+  svo::DeviceBuffer<float> device_loss(1, svo::Device::CUDA);
+  svo::DeviceBuffer<float> device_total_weight(1, svo::Device::CUDA);
+  svo::RenderIntervalBuffer intervals;
+
+  svo::build_render_intervals_cuda(
+      device_nodes.data(),
+      device_nodes.size(),
+      device_payload_indices.data(),
+      device_payload_indices.size(),
+      octree.max_depth(),
+      octree.root_bounds(),
+      device_origins.data(),
+      device_directions.data(),
+      origins.size(),
+      {},
+      intervals);
+  svo::render_volume_from_intervals_cuda(
+      intervals,
+      device_sigma.data(),
+      device_color.data(),
+      device_rgb.data(),
+      device_depth.data(),
+      device_opacity.data(),
+      origins.size(),
+      sigma.size());
+  svo::ray_color_consistency_loss_forward_cuda(
+      intervals,
+      device_color.data(),
+      device_target_rgb.data(),
+      device_loss.data(),
+      device_total_weight.data(),
+      origins.size(),
+      sigma.size(),
+      false,
+      0.1f);
+  svo::ray_color_consistency_loss_backward_cuda(
+      intervals,
+      device_color.data(),
+      device_target_rgb.data(),
+      device_grad_loss.data(),
+      device_total_weight.data(),
+      device_grad_color.data(),
+      origins.size(),
+      sigma.size(),
+      false,
+      0.1f);
+
+  const float alpha0 = 1.0f - std::exp(-sigma[0] * 0.5f);
+  const float alpha1 = 1.0f - std::exp(-sigma[1] * 0.5f);
+  const float weight0 = alpha0;
+  const float weight1 = (1.0f - alpha0) * alpha1;
+  const float total_weight = weight0 + weight1;
+  const float expected_loss = (weight0 * color[0] * color[0] + weight1 * color[3] * color[3]) / total_weight;
+  const std::vector<float> actual_loss = device_loss.to_host();
+  const std::vector<float> actual_grad_color = device_grad_color.to_host();
+  require_close(actual_loss[0], expected_loss, 2.0e-5f, "ray color opacity-weighted loss");
+  require_close(actual_grad_color[0], 2.0f * weight0 * color[0] / total_weight, 2.0e-5f, "ray color first gradient");
+  require_close(actual_grad_color[3], 2.0f * weight1 * color[3] / total_weight, 2.0e-5f, "ray color second gradient");
+}
+
+
 void test_cuda_backward_single_leaf_matches_analytic_gradient() {
   svo::BuildOptions build_options;
   build_options.max_depth = 0;
@@ -953,6 +1038,7 @@ int main() {
   test_interval_backward_matches_direct_with_early_stop_and_negative_sigma();
   test_interval_backward_matches_direct_empty_and_zero_rays();
   test_interval_backward_before_forward_fails_clearly();
+  test_ray_color_consistency_uses_opacity_weights();
   test_cuda_backward_single_leaf_matches_analytic_gradient();
   test_cuda_backward_negative_sigma_has_zero_gradient();
   test_wide_cuda_backward_single_leaf_matches_analytic_gradient();

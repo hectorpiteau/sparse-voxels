@@ -190,6 +190,104 @@ def test_render_volume_torch_cuda_intervals_match_direct_when_available() -> Non
         torch.testing.assert_close(actual, expected, atol=2e-5, rtol=1e-5)
 
 
+def test_ray_color_consistency_loss_huber_backward_when_available() -> None:
+    torch = _torch_cuda()
+    tree = svo.Octree.from_voxels(np.array([[0, 0, 0]], dtype=np.int32), max_depth=0)
+    cuda_tree = tree.to("cuda")
+    origins = torch.tensor([[-1.0, 0.5, 0.5]], device="cuda", dtype=torch.float32)
+    directions = torch.tensor([[1.0, 0.0, 0.0]], device="cuda", dtype=torch.float32)
+    sigma = torch.tensor([1.0], device="cuda", dtype=torch.float32)
+    color = torch.tensor([[0.2, 0.8, 0.4]], device="cuda", dtype=torch.float32, requires_grad=True)
+    target = torch.tensor([[0.1, 0.6, 0.7]], device="cuda", dtype=torch.float32)
+
+    _rgb, _depth, _opacity, intervals = cuda_tree._render_volume_intervals_torch(
+        origins,
+        directions,
+        sigma,
+        color.detach(),
+        0.0,
+        float("inf"),
+        (0.0, 0.0, 0.0),
+        1.0e-4,
+        False,
+        True,
+    )
+    loss = svo.ray_color_consistency_loss(intervals, color, target, huber_delta=0.2)
+    loss.backward()
+
+    residual = color.detach() - target
+    abs_residual = residual.abs()
+    delta = torch.tensor(0.2, device="cuda")
+    expected_loss = torch.where(
+        abs_residual <= delta,
+        0.5 * residual.square(),
+        delta * (abs_residual - 0.5 * delta),
+    ).sum()
+    expected_grad = torch.where(abs_residual <= delta, residual, delta * residual.sign())
+    torch.testing.assert_close(loss, expected_loss.squeeze(), atol=2e-5, rtol=1e-5)
+    torch.testing.assert_close(color.grad, expected_grad, atol=2e-5, rtol=1e-5)
+
+
+def test_ray_color_consistency_loss_uses_opacity_weights_when_available() -> None:
+    torch = _torch_cuda()
+    tree = svo.Octree.from_voxels(
+        np.array([[0, 0, 0], [1, 0, 0]], dtype=np.int32),
+        max_depth=1,
+        root_bounds=np.array([[0.0, 0.0, 0.0], [2.0, 2.0, 2.0]], dtype=np.float32),
+    )
+    cuda_tree = tree.to("cuda")
+    origins = torch.tensor([[-1.0, 0.25, 0.25]], device="cuda", dtype=torch.float32)
+    directions = torch.tensor([[1.0, 0.0, 0.0]], device="cuda", dtype=torch.float32)
+    sigma = torch.tensor([0.25, 2.0], device="cuda", dtype=torch.float32)
+    color = torch.tensor(
+        [[0.2, 0.0, 0.0], [0.8, 0.0, 0.0]],
+        device="cuda",
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    target = torch.zeros((1, 3), device="cuda", dtype=torch.float32)
+
+    _rgb, _depth, _opacity, intervals = cuda_tree._render_volume_intervals_torch(
+        origins,
+        directions,
+        sigma,
+        color.detach(),
+        0.0,
+        float("inf"),
+        (0.0, 0.0, 0.0),
+        1.0e-4,
+        False,
+        True,
+    )
+    loss = svo.ray_color_consistency_loss(intervals, color, target, loss="l2")
+    loss.backward()
+
+    alpha = 1.0 - torch.exp(-sigma)
+    transmittance = torch.stack((torch.ones_like(alpha[0]), 1.0 - alpha[0]))
+    weights = transmittance * alpha
+    expected_loss = (weights * color.detach().square().sum(dim=-1)).sum() / weights.sum()
+    expected_grad = 2.0 * weights[:, None] * color.detach() / weights.sum()
+    torch.testing.assert_close(loss, expected_loss, atol=2e-5, rtol=1e-5)
+    torch.testing.assert_close(color.grad, expected_grad, atol=2e-5, rtol=1e-5)
+
+
+def test_ray_color_consistency_loss_rejects_invalid_loss_when_available() -> None:
+    torch = _torch_cuda()
+    tree = svo.Octree.from_voxels(np.array([[0, 0, 0]], dtype=np.int32), max_depth=0)
+    cuda_tree = tree.to("cuda")
+    origins = torch.tensor([[-1.0, 0.5, 0.5]], device="cuda", dtype=torch.float32)
+    directions = torch.tensor([[1.0, 0.0, 0.0]], device="cuda", dtype=torch.float32)
+    sigma = torch.tensor([1.0], device="cuda", dtype=torch.float32)
+    color = torch.tensor([[0.2, 0.8, 0.4]], device="cuda", dtype=torch.float32)
+    target = torch.tensor([[0.1, 0.6, 0.7]], device="cuda", dtype=torch.float32)
+    _rgb, _depth, _opacity, intervals = cuda_tree._render_volume_intervals_torch(
+        origins, directions, sigma, color, 0.0, float("inf"), (0.0, 0.0, 0.0), 1.0e-4, False, True
+    )
+
+    with pytest.raises(ValueError, match="ray color loss"):
+        svo.ray_color_consistency_loss(intervals, color, target, loss="bad")
+
+
 def test_render_volume_torch_cuda_wide4_matches_cpu_when_available() -> None:
     torch = _torch_cuda()
     coords = np.array([[0, 0, 0], [4, 4, 4], [15, 15, 15]], dtype=np.int32)

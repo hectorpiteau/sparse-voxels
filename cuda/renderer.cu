@@ -2302,6 +2302,131 @@ __global__ void render_volume_backward_from_intervals_kernel(
   }
 }
 
+
+__device__ float huber_loss_component_device(float residual, float delta) noexcept {
+  const float abs_residual = fabsf(residual);
+  if (abs_residual <= delta) {
+    return 0.5f * residual * residual;
+  }
+  return delta * (abs_residual - 0.5f * delta);
+}
+
+__device__ float huber_grad_component_device(float residual, float delta) noexcept {
+  const float abs_residual = fabsf(residual);
+  if (abs_residual <= delta) {
+    return residual;
+  }
+  return residual < 0.0f ? -delta : delta;
+}
+
+__global__ void ray_color_consistency_forward_kernel(
+    const std::uint32_t* ray_indices,
+    const std::uint32_t* payload_indices,
+    const float* interval_alpha,
+    const float* interval_transmittance,
+    const float* color,
+    const glm::vec3* target_rgb,
+    float* loss,
+    float* total_weight,
+    std::size_t interval_count,
+    std::size_t ray_count,
+    std::size_t payload_rows,
+    bool huber,
+    float huber_delta) {
+  const std::size_t interval = static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
+      static_cast<std::size_t>(threadIdx.x);
+  if (interval >= interval_count) {
+    return;
+  }
+
+  const std::uint32_t ray_index = ray_indices[interval];
+  const std::uint32_t payload_index = payload_indices[interval];
+  if (static_cast<std::size_t>(ray_index) >= ray_count || static_cast<std::size_t>(payload_index) >= payload_rows) {
+    return;
+  }
+
+  const float weight = interval_transmittance[interval] * interval_alpha[interval];
+  if (!(weight > 0.0f) || !isfinite(weight)) {
+    return;
+  }
+
+  const std::size_t color_index = static_cast<std::size_t>(payload_index) * 3u;
+  const glm::vec3 target = target_rgb[static_cast<std::size_t>(ray_index)];
+  const float residual_x = color[color_index] - target.x;
+  const float residual_y = color[color_index + 1u] - target.y;
+  const float residual_z = color[color_index + 2u] - target.z;
+  float interval_loss = 0.0f;
+  if (huber) {
+    interval_loss = huber_loss_component_device(residual_x, huber_delta) +
+        huber_loss_component_device(residual_y, huber_delta) +
+        huber_loss_component_device(residual_z, huber_delta);
+  } else {
+    interval_loss = residual_x * residual_x + residual_y * residual_y + residual_z * residual_z;
+  }
+
+  atomicAdd(loss, weight * interval_loss);
+  atomicAdd(total_weight, weight);
+}
+
+__global__ void finalize_ray_color_consistency_loss_kernel(float* loss, const float* total_weight) {
+  const float denom = fmaxf(total_weight[0], kEpsilon);
+  loss[0] = loss[0] / denom;
+}
+
+__global__ void ray_color_consistency_backward_kernel(
+    const std::uint32_t* ray_indices,
+    const std::uint32_t* payload_indices,
+    const float* interval_alpha,
+    const float* interval_transmittance,
+    const float* color,
+    const glm::vec3* target_rgb,
+    const float* grad_loss,
+    const float* total_weight,
+    float* grad_color,
+    std::size_t interval_count,
+    std::size_t ray_count,
+    std::size_t payload_rows,
+    bool huber,
+    float huber_delta) {
+  const std::size_t interval = static_cast<std::size_t>(blockIdx.x) * static_cast<std::size_t>(blockDim.x) +
+      static_cast<std::size_t>(threadIdx.x);
+  if (interval >= interval_count) {
+    return;
+  }
+
+  const float denom = total_weight[0];
+  if (!(denom > kEpsilon)) {
+    return;
+  }
+
+  const std::uint32_t ray_index = ray_indices[interval];
+  const std::uint32_t payload_index = payload_indices[interval];
+  if (static_cast<std::size_t>(ray_index) >= ray_count || static_cast<std::size_t>(payload_index) >= payload_rows) {
+    return;
+  }
+
+  const float weight = interval_transmittance[interval] * interval_alpha[interval];
+  if (!(weight > 0.0f) || !isfinite(weight)) {
+    return;
+  }
+
+  const float scale = grad_loss[0] * weight / denom;
+  const std::size_t color_index = static_cast<std::size_t>(payload_index) * 3u;
+  const glm::vec3 target = target_rgb[static_cast<std::size_t>(ray_index)];
+  const float residual_x = color[color_index] - target.x;
+  const float residual_y = color[color_index + 1u] - target.y;
+  const float residual_z = color[color_index + 2u] - target.z;
+  if (huber) {
+    atomicAdd(&grad_color[color_index], scale * huber_grad_component_device(residual_x, huber_delta));
+    atomicAdd(&grad_color[color_index + 1u], scale * huber_grad_component_device(residual_y, huber_delta));
+    atomicAdd(&grad_color[color_index + 2u], scale * huber_grad_component_device(residual_z, huber_delta));
+  } else {
+    atomicAdd(&grad_color[color_index], scale * 2.0f * residual_x);
+    atomicAdd(&grad_color[color_index + 1u], scale * 2.0f * residual_y);
+    atomicAdd(&grad_color[color_index + 2u], scale * 2.0f * residual_z);
+  }
+}
+
 void check_not_null(const void* pointer, std::size_t count, const char* name) {
   if (count != 0 && pointer == nullptr) {
     throw ValidationError(std::string(name) + " cannot be null when count is non-zero");
@@ -3133,6 +3258,122 @@ void render_volume_backward_from_intervals_cuda(
       payload_rows,
       options.background_color);
   check_cuda_launch(cudaGetLastError(), "render_volume_backward_from_intervals_kernel launch");
+}
+
+void ray_color_consistency_loss_forward_cuda(
+    const RenderIntervalBuffer& intervals,
+    const float* color,
+    const glm::vec3* target_rgb,
+    float* loss,
+    float* total_weight,
+    std::size_t ray_count,
+    std::size_t payload_rows,
+    bool huber,
+    float huber_delta,
+    CudaStreamHandle stream) {
+  if (intervals.ray_count != ray_count) {
+    throw ValidationError("interval buffer ray count does not match target ray count");
+  }
+  if (!intervals.forward_aux_valid) {
+    throw ValidationError("interval buffer forward auxiliary data is not valid; run interval forward before ray color loss");
+  }
+  if (!is_finite(huber_delta) || huber_delta <= 0.0f) {
+    throw ValidationError("huber_delta must be finite and positive");
+  }
+  check_not_null(color, payload_rows * 3u, "color");
+  check_not_null(target_rgb, ray_count, "target_rgb");
+  check_not_null(loss, 1u, "loss");
+  check_not_null(total_weight, 1u, "total_weight");
+
+  cudaStream_t cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+  check_cuda_launch(cudaMemsetAsync(loss, 0, sizeof(float), cuda_stream), "cudaMemsetAsync ray color loss");
+  check_cuda_launch(
+      cudaMemsetAsync(total_weight, 0, sizeof(float), cuda_stream),
+      "cudaMemsetAsync ray color total weight");
+  if (ray_count == 0 || intervals.interval_count == 0) {
+    return;
+  }
+  check_not_null(intervals.ray_indices.data(), intervals.interval_count, "interval ray_indices");
+  check_not_null(intervals.payload_indices.data(), intervals.interval_count, "interval payload_indices");
+  check_not_null(intervals.alpha.data(), intervals.interval_count, "interval alpha");
+  check_not_null(intervals.transmittance.data(), intervals.interval_count, "interval transmittance");
+
+  constexpr int kBlockSize = 128;
+  const int grid_size = static_cast<int>((intervals.interval_count + static_cast<std::size_t>(kBlockSize) - 1u) /
+      static_cast<std::size_t>(kBlockSize));
+  ray_color_consistency_forward_kernel<<<grid_size, kBlockSize, 0, cuda_stream>>>(
+      intervals.ray_indices.data(),
+      intervals.payload_indices.data(),
+      intervals.alpha.data(),
+      intervals.transmittance.data(),
+      color,
+      target_rgb,
+      loss,
+      total_weight,
+      intervals.interval_count,
+      ray_count,
+      payload_rows,
+      huber,
+      huber_delta);
+  check_cuda_launch(cudaGetLastError(), "ray_color_consistency_forward_kernel launch");
+  finalize_ray_color_consistency_loss_kernel<<<1, 1, 0, cuda_stream>>>(loss, total_weight);
+  check_cuda_launch(cudaGetLastError(), "finalize_ray_color_consistency_loss_kernel launch");
+}
+
+void ray_color_consistency_loss_backward_cuda(
+    const RenderIntervalBuffer& intervals,
+    const float* color,
+    const glm::vec3* target_rgb,
+    const float* grad_loss,
+    const float* total_weight,
+    float* grad_color,
+    std::size_t ray_count,
+    std::size_t payload_rows,
+    bool huber,
+    float huber_delta,
+    CudaStreamHandle stream) {
+  if (intervals.ray_count != ray_count) {
+    throw ValidationError("interval buffer ray count does not match target ray count");
+  }
+  if (!intervals.forward_aux_valid) {
+    throw ValidationError("interval buffer forward auxiliary data is not valid; run interval forward before ray color loss backward");
+  }
+  if (!is_finite(huber_delta) || huber_delta <= 0.0f) {
+    throw ValidationError("huber_delta must be finite and positive");
+  }
+  check_not_null(color, payload_rows * 3u, "color");
+  check_not_null(target_rgb, ray_count, "target_rgb");
+  check_not_null(grad_loss, 1u, "grad_loss");
+  check_not_null(total_weight, 1u, "total_weight");
+  check_not_null(grad_color, payload_rows * 3u, "grad_color");
+  if (ray_count == 0 || intervals.interval_count == 0) {
+    return;
+  }
+  check_not_null(intervals.ray_indices.data(), intervals.interval_count, "interval ray_indices");
+  check_not_null(intervals.payload_indices.data(), intervals.interval_count, "interval payload_indices");
+  check_not_null(intervals.alpha.data(), intervals.interval_count, "interval alpha");
+  check_not_null(intervals.transmittance.data(), intervals.interval_count, "interval transmittance");
+
+  constexpr int kBlockSize = 128;
+  const int grid_size = static_cast<int>((intervals.interval_count + static_cast<std::size_t>(kBlockSize) - 1u) /
+      static_cast<std::size_t>(kBlockSize));
+  cudaStream_t cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+  ray_color_consistency_backward_kernel<<<grid_size, kBlockSize, 0, cuda_stream>>>(
+      intervals.ray_indices.data(),
+      intervals.payload_indices.data(),
+      intervals.alpha.data(),
+      intervals.transmittance.data(),
+      color,
+      target_rgb,
+      grad_loss,
+      total_weight,
+      grad_color,
+      intervals.interval_count,
+      ray_count,
+      payload_rows,
+      huber,
+      huber_delta);
+  check_cuda_launch(cudaGetLastError(), "ray_color_consistency_backward_kernel launch");
 }
 
 

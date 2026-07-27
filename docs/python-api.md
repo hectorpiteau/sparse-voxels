@@ -141,6 +141,7 @@ result = svo.refine_octree(
     split_threshold=1.0,
     prune_threshold=0.01,
     merge_threshold=0.05,
+    growth_policy="ranked",
 )
 tree = result.tree
 sigma = result.sigma
@@ -150,3 +151,6 @@ color = result.color
 CUDA Torch payload remapping stays on CUDA when called with a CUDA-owned tree.
 The compact topology is rebuilt on CPU from leaf specs and reuploaded. V1 is
 experimental, `Octree8`-only, and requires one payload row per leaf.
+The default `growth_policy="error"` rejects rebuilds above
+`max_leaf_growth`. Use `"ranked"` to select the highest-scoring splits that fit
+the limit and defer the remaining candidates.
