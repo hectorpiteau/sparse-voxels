@@ -11,6 +11,7 @@
 #include <svo/Renderer.hpp>
 #include <svo/Serialization.hpp>
 #include <svo/Version.hpp>
+#include <svo/VoxelRegularization.hpp>
 
 #include <vector>
 

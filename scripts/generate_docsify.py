@@ -29,6 +29,7 @@ DOC_PAGES = [
     DocPage("Python API", "python-api.md", "Python objects, NumPy paths, and CUDA/Torch paths."),
     DocPage("C++ API", "cpp-api.md", "Public C++ headers, examples, and CMake usage."),
     DocPage("PyTorch Rendering", "pytorch-rendering.md", "CUDA tensor interop, VolumeRenderer, and autograd."),
+    DocPage("Voxel Regularization", "voxel-regularization.md", "Native mixed-depth adjacency and voxel-domain losses."),
     DocPage("Architecture", "architecture.md", "Layering, ownership, repository layout, and design rules."),
     DocPage("Data Layout", "data-layout.md", "Node descriptors, branching modes, and payload indirection."),
     DocPage("File Format", "file-format.md", "Saved .svo scenes, payload arrays, and benchmark loading."),

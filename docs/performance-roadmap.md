@@ -49,6 +49,7 @@ Current C++ benchmark entry points:
 ./build-cuda/svo_render_benchmark --operation both --scene sparse_random --grid-size 64 --branching both --render-strategy direct --seed 20260712 --density 0.035 --iterations 20 --count 262144 --jsonl benchmarks/results/local.jsonl
 ./build-cuda/svo_render_benchmark --operation both --scene sparse_random --grid-size 64 --branching both --render-strategy intervals --seed 20260712 --density 0.035 --iterations 20 --count 262144 --jsonl benchmarks/results/local.jsonl
 ./build-cuda/svo_render_benchmark --operation forward --scene-file outputs/nerf_octree/model.svo --iterations 20 --count 262144 --jsonl benchmarks/results/local.jsonl
+./build-cuda/svo_voxel_regularization_benchmark --leaf-depth 5 --iterations 20
 ```
 
 Common flags:

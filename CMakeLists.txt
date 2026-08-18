@@ -45,6 +45,7 @@ add_library(
   src/Renderer.cpp
   src/Serialization.cpp
   src/Version.cpp
+  src/VoxelRegularization.cpp
 )
 add_library(svo::core ALIAS svo_core)
 
@@ -68,7 +69,16 @@ target_compile_definitions(
 )
 
 if(SVO_ENABLE_CUDA)
-  target_sources(svo_core PRIVATE cuda/generate_rays.cu cuda/interpolation.cu cuda/query_points.cu cuda/raycast.cu cuda/renderer.cu)
+  target_sources(
+    svo_core
+    PRIVATE
+      cuda/generate_rays.cu
+      cuda/interpolation.cu
+      cuda/query_points.cu
+      cuda/raycast.cu
+      cuda/renderer.cu
+      cuda/voxel_regularization.cu
+  )
   set_target_properties(
     svo_core
     PROPERTIES
@@ -86,6 +96,9 @@ if(SVO_ENABLE_CUDA)
 
   add_executable(svo_render_benchmark benchmarks/cpp/render_benchmark.cpp)
   target_link_libraries(svo_render_benchmark PRIVATE svo_core)
+
+  add_executable(svo_voxel_regularization_benchmark benchmarks/cpp/voxel_regularization_benchmark.cpp)
+  target_link_libraries(svo_voxel_regularization_benchmark PRIVATE svo_core)
 endif()
 
 install(
@@ -175,6 +188,10 @@ if(BUILD_TESTING AND SVO_BUILD_TESTS)
   target_link_libraries(svo_serialization_test PRIVATE svo_core)
   add_test(NAME svo_serialization_test COMMAND svo_serialization_test)
 
+  add_executable(svo_voxel_regularization_test tests/cpp/test_voxel_regularization.cpp)
+  target_link_libraries(svo_voxel_regularization_test PRIVATE svo_core)
+  add_test(NAME svo_voxel_regularization_test COMMAND svo_voxel_regularization_test)
+
   if(SVO_ENABLE_CUDA)
     add_executable(svo_query_cuda_test tests/cpp/test_query_cuda.cpp)
     target_link_libraries(svo_query_cuda_test PRIVATE svo_core)
@@ -195,5 +212,9 @@ if(BUILD_TESTING AND SVO_BUILD_TESTS)
     add_executable(svo_camera_cuda_test tests/cpp/test_camera_cuda.cpp)
     target_link_libraries(svo_camera_cuda_test PRIVATE svo_core)
     add_test(NAME svo_camera_cuda_test COMMAND svo_camera_cuda_test)
+
+    add_executable(svo_voxel_regularization_cuda_test tests/cpp/test_voxel_regularization_cuda.cpp)
+    target_link_libraries(svo_voxel_regularization_cuda_test PRIVATE svo_core)
+    add_test(NAME svo_voxel_regularization_cuda_test COMMAND svo_voxel_regularization_cuda_test)
   endif()
 endif()

@@ -72,14 +72,13 @@ def test_make_root_bounds_centers_scene() -> None:
     )
 
 
-def test_build_leaf_tv_edges_full_grid() -> None:
+def test_build_native_tv_adjacency_full_grid() -> None:
     module = _load_example_module()
     tree = svo.Octree.full_grid(max_depth=2, leaf_depth=1)
 
-    src, dst = module.build_leaf_tv_edges(tree)
+    adjacency = module.make_tv_adjacency(tree)
 
-    assert src.dtype == np.int64
-    assert dst.dtype == np.int64
-    assert src.shape == dst.shape
-    assert len(src) == 12
-    assert len(set(zip(src.tolist(), dst.tolist(), strict=True))) == 12
+    assert adjacency.device == "cpu"
+    assert adjacency.num_leaves == 8
+    assert adjacency.num_edges == 12
+    assert adjacency.memory_bytes == 12 * 13

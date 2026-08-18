@@ -1167,7 +1167,7 @@ Goal: publish a minimal useful release.
 - [x] Keep payload remapping CUDA-resident for Torch CUDA tensors.
 - [x] Mark topology refinement as non-differentiable and `Octree8`-only.
 - [ ] Add contribution/visibility-based leaf scores after density-based refinement is stable.
-- [ ] Build the first NeRF Lego reconstruction example on top of adaptive refinement.
+- [x] Build the first NeRF Lego reconstruction example on top of adaptive refinement.
 
 ### Release checklist
 
@@ -1210,12 +1210,23 @@ Goal: publish first differentiable rendering release.
 ### Required features
 
 - [ ] Brick payload layout.
-- [ ] Trilinear interpolation.
-- [ ] Forward renderer.
-- [ ] Backward renderer.
-- [ ] PyTorch autograd integration.
-- [ ] Gradcheck tests.
-- [ ] Optimization example.
+- [x] Trilinear interpolation.
+- [x] Forward renderer.
+- [x] Backward renderer.
+- [x] PyTorch autograd integration.
+- [x] Gradcheck tests.
+- [x] Optimization example.
+
+### Native voxel regularization
+
+- [x] Add explicit immutable `VoxelAdjacency` derived from `Octree8` topology.
+- [x] Enumerate mixed-depth occupied face neighbors without dense-grid expansion.
+- [x] Weight interfaces by physical shared face area over center distance.
+- [x] Add CPU NumPy L1, L2, and Huber reference losses.
+- [x] Add CUDA Torch custom forward/backward with optional deterministic edge sampling.
+- [x] Rebuild adjacency after adaptive topology replacement in the reconstruction example.
+- [ ] Add `Wide4` adjacency after equivalent leaf geometry metadata is available.
+- [ ] Add explicit empty/interior/exterior boundary regularization policies.
 
 ### Acceptance criteria
 

@@ -27,6 +27,7 @@
 #include <svo/Renderer.hpp>
 #include <svo/Serialization.hpp>
 #include <svo/Version.hpp>
+#include <svo/VoxelRegularization.hpp>
 
 namespace py = pybind11;
 using namespace pybind11::literals;
@@ -68,6 +69,67 @@ svo::BranchingMode branching_from_python(const std::string& branching) {
     return svo::BranchingMode::Wide4;
   }
   throw py::value_error("branching must be 'octree8' or 'wide4'");
+}
+
+svo::VoxelPenalty voxel_penalty_from_python(const std::string& penalty) {
+  if (penalty == "l1") {
+    return svo::VoxelPenalty::L1;
+  }
+  if (penalty == "l2") {
+    return svo::VoxelPenalty::L2;
+  }
+  if (penalty == "huber") {
+    return svo::VoxelPenalty::Huber;
+  }
+  throw py::value_error("penalty must be 'l1', 'l2', or 'huber'");
+}
+
+svo::VoxelReduction voxel_reduction_from_python(const std::string& reduction) {
+  if (reduction == "sum") {
+    return svo::VoxelReduction::Sum;
+  }
+  if (reduction == "mean") {
+    return svo::VoxelReduction::Mean;
+  }
+  throw py::value_error("reduction must be 'sum' or 'mean'");
+}
+
+svo::VoxelLossOptions voxel_loss_options_from_python(
+    const std::string& penalty,
+    double huber_delta,
+    py::object axis_weights,
+    const std::string& reduction,
+    std::size_t sample_count,
+    std::uint64_t seed) {
+  if (!std::isfinite(huber_delta) || huber_delta <= 0.0 ||
+      huber_delta > static_cast<double>(std::numeric_limits<float>::max())) {
+    throw py::value_error("huber_delta must be finite, positive, and representable as float32");
+  }
+  py::sequence weights;
+  try {
+    weights = py::cast<py::sequence>(axis_weights);
+  } catch (const py::cast_error&) {
+    throw py::type_error("axis_weights must be a sequence of three numbers");
+  }
+  if (weights.size() != 3) {
+    throw py::value_error("axis_weights must contain exactly three values");
+  }
+
+  svo::VoxelLossOptions options;
+  options.penalty = voxel_penalty_from_python(penalty);
+  options.reduction = voxel_reduction_from_python(reduction);
+  options.huber_delta = static_cast<float>(huber_delta);
+  for (int axis = 0; axis < 3; ++axis) {
+    const double value = py::cast<double>(weights[axis]);
+    if (!std::isfinite(value) || value < 0.0 ||
+        value > static_cast<double>(std::numeric_limits<float>::max())) {
+      throw py::value_error("axis weights must be finite, non-negative, and representable as float32");
+    }
+    options.axis_weights[axis] = static_cast<float>(value);
+  }
+  options.sample_count = sample_count;
+  options.seed = seed;
+  return options;
 }
 
 std::vector<glm::ivec3> coordinates_from_numpy(const py::array& array) {
@@ -728,6 +790,98 @@ py::tuple render_volume_cpu_binding(
   return render_batch_to_numpy(results, rays.image_shaped);
 }
 
+double voxel_neighbor_loss_cpu_binding(
+    const svo::VoxelAdjacency& adjacency,
+    py::array values,
+    py::object importance,
+    const std::string& penalty,
+    double huber_delta,
+    py::object axis_weights,
+    const std::string& reduction,
+    std::size_t sample_count,
+    std::uint64_t seed) {
+  if (values.ndim() != 1 && values.ndim() != 2) {
+    throw py::value_error("values must have shape (P,) or (P, C)");
+  }
+  if (!is_c_contiguous(values)) {
+    throw py::value_error("values must be C-contiguous");
+  }
+  const std::size_t payload_rows = static_cast<std::size_t>(values.shape(0));
+  const std::size_t channels =
+      values.ndim() == 1 ? 1u : static_cast<std::size_t>(values.shape(1));
+  if (channels == 0) {
+    throw py::value_error("values must contain at least one channel");
+  }
+  const svo::VoxelLossOptions options = voxel_loss_options_from_python(
+      penalty,
+      huber_delta,
+      axis_weights,
+      reduction,
+      sample_count,
+      seed);
+
+  const bool float_values = py::isinstance<py::array_t<float>>(values);
+  const bool double_values = py::isinstance<py::array_t<double>>(values);
+  if (!float_values && !double_values) {
+    throw py::type_error("values must have dtype float32 or float64");
+  }
+
+  py::array importance_array;
+  if (!importance.is_none()) {
+    importance_array = py::array::ensure(importance);
+    if (!importance_array) {
+      throw py::type_error("importance must be a NumPy array");
+    }
+    if (importance_array.ndim() != 1 ||
+        importance_array.shape(0) != values.shape(0)) {
+      throw py::value_error("importance must have shape (P,)");
+    }
+    if (!is_c_contiguous(importance_array)) {
+      throw py::value_error("importance must be C-contiguous");
+    }
+    if ((float_values && !py::isinstance<py::array_t<float>>(importance_array)) ||
+        (double_values && !py::isinstance<py::array_t<double>>(importance_array))) {
+      throw py::type_error("importance must have the same dtype as values");
+    }
+  }
+
+  if (float_values) {
+    const auto* value_data = static_cast<const float*>(values.data());
+    const auto* importance_data = importance.is_none()
+        ? nullptr
+        : static_cast<const float*>(importance_array.data());
+    float result = 0.0f;
+    {
+      py::gil_scoped_release release;
+      result = svo::voxel_neighbor_loss_float(
+          adjacency,
+          value_data,
+          payload_rows,
+          channels,
+          importance_data,
+          options);
+    }
+    return static_cast<double>(result);
+  }
+
+  const auto* value_data = static_cast<const double*>(values.data());
+  const auto* importance_data = importance.is_none()
+      ? nullptr
+      : static_cast<const double*>(importance_array.data());
+  double result = 0.0;
+  {
+    py::gil_scoped_release release;
+    result = svo::voxel_neighbor_loss_double(
+        adjacency,
+        value_data,
+        payload_rows,
+        channels,
+        importance_data,
+        options);
+  }
+  return result;
+}
+
 
 py::tuple raycast_batch_to_numpy(const svo::RaycastBatch& results, bool image_shaped) {
   if (image_shaped) {
@@ -1082,6 +1236,220 @@ void check_torch_shape_equals(
   }
 }
 
+class CudaVoxelAdjacencyOwner {
+ public:
+  CudaVoxelAdjacencyOwner(svo::VoxelAdjacency host_adjacency, int device_index)
+      : host_adjacency_(std::move(host_adjacency)),
+        device_index_(device_index) {
+    CudaDeviceGuard guard(device_index_);
+    device_sources_ = svo::DeviceBuffer<std::uint32_t>::from_host(
+        host_adjacency_.sources(),
+        svo::Device::CUDA);
+    device_destinations_ = svo::DeviceBuffer<std::uint32_t>::from_host(
+        host_adjacency_.destinations(),
+        svo::Device::CUDA);
+    device_weights_ = svo::DeviceBuffer<float>::from_host(
+        host_adjacency_.weights(),
+        svo::Device::CUDA);
+    device_axes_ = svo::DeviceBuffer<std::uint8_t>::from_host(
+        host_adjacency_.axes(),
+        svo::Device::CUDA);
+    refresh_view();
+  }
+
+  ~CudaVoxelAdjacencyOwner() {
+    release();
+  }
+
+  CudaVoxelAdjacencyOwner(const CudaVoxelAdjacencyOwner&) = delete;
+  CudaVoxelAdjacencyOwner& operator=(const CudaVoxelAdjacencyOwner&) = delete;
+  CudaVoxelAdjacencyOwner(CudaVoxelAdjacencyOwner&&) noexcept = default;
+  CudaVoxelAdjacencyOwner& operator=(CudaVoxelAdjacencyOwner&&) noexcept = default;
+
+  void release() noexcept {
+    try {
+      CudaDeviceGuard guard(device_index_);
+      device_sources_.release();
+      device_destinations_.release();
+      device_weights_.release();
+      device_axes_.release();
+    } catch (...) {
+      device_sources_.release();
+      device_destinations_.release();
+      device_weights_.release();
+      device_axes_.release();
+    }
+    view_ = {};
+  }
+
+  std::size_t num_edges() const noexcept { return host_adjacency_.num_edges(); }
+  std::size_t num_leaves() const noexcept { return host_adjacency_.num_leaves(); }
+  std::size_t memory_bytes() const noexcept { return host_adjacency_.memory_bytes(); }
+  std::uint64_t topology_signature() const noexcept {
+    return host_adjacency_.topology_signature();
+  }
+  int device_index() const noexcept { return device_index_; }
+  const svo::VoxelAdjacency& host_adjacency() const noexcept {
+    return host_adjacency_;
+  }
+
+  py::tuple loss_forward_torch(
+      py::object values,
+      py::object importance,
+      const std::string& penalty,
+      double huber_delta,
+      py::object axis_weights,
+      const std::string& reduction,
+      std::size_t sample_count,
+      std::uint64_t seed) const {
+    py::object torch = import_torch();
+    check_torch_float32_tensor(torch, values, "values", device_index_);
+    const TorchPayloadShape shape = torch_payload_shape(torch, values);
+    const std::size_t payload_rows = static_cast<std::size_t>(shape.rows);
+    const std::size_t channels = static_cast<std::size_t>(shape.channels);
+    if (payload_rows < host_adjacency_.minimum_payload_rows()) {
+      throw py::value_error("values do not contain every adjacency payload row");
+    }
+
+    const float* importance_data = nullptr;
+    if (!importance.is_none()) {
+      check_torch_float32_tensor(torch, importance, "importance", device_index_);
+      const std::vector<py::ssize_t> importance_shape = torch_shape(importance);
+      if (importance_shape.size() != 1 || importance_shape[0] != shape.rows) {
+        throw py::value_error("importance must have shape (P,)");
+      }
+      importance_data = reinterpret_cast<const float*>(torch_data_ptr(importance));
+    }
+    const svo::VoxelLossOptions options = voxel_loss_options_from_python(
+        penalty,
+        huber_delta,
+        axis_weights,
+        reduction,
+        sample_count,
+        seed);
+    py::object device = values.attr("device");
+    py::object loss = torch.attr("zeros")(
+        py::tuple(),
+        "dtype"_a = torch.attr("float32"),
+        "device"_a = device);
+    py::object normalizer = torch.attr("zeros")(
+        py::tuple(),
+        "dtype"_a = torch.attr("float32"),
+        "device"_a = device);
+
+    CudaDeviceGuard guard(device_index_);
+    const auto* values_data =
+        reinterpret_cast<const float*>(torch_data_ptr(values));
+    auto* loss_data = reinterpret_cast<float*>(torch_data_ptr(loss));
+    auto* normalizer_data =
+        reinterpret_cast<float*>(torch_data_ptr(normalizer));
+    const svo::CudaStreamHandle stream = torch_current_stream(torch, values);
+    {
+      py::gil_scoped_release release;
+      svo::voxel_neighbor_loss_forward_cuda(
+          view_,
+          values_data,
+          importance_data,
+          loss_data,
+          normalizer_data,
+          payload_rows,
+          channels,
+          options,
+          stream);
+    }
+    return py::make_tuple(loss, normalizer);
+  }
+
+  py::object loss_backward_torch(
+      py::object values,
+      py::object importance,
+      py::object grad_loss,
+      py::object normalizer,
+      const std::string& penalty,
+      double huber_delta,
+      py::object axis_weights,
+      const std::string& reduction,
+      std::size_t sample_count,
+      std::uint64_t seed) const {
+    py::object torch = import_torch();
+    check_torch_float32_tensor(torch, values, "values", device_index_);
+    check_torch_float32_tensor(torch, grad_loss, "grad_loss", device_index_);
+    check_torch_float32_tensor(torch, normalizer, "normalizer", device_index_);
+    if (!torch_shape(grad_loss).empty() || !torch_shape(normalizer).empty()) {
+      throw py::value_error("grad_loss and normalizer must be scalar tensors");
+    }
+    const TorchPayloadShape shape = torch_payload_shape(torch, values);
+    const std::size_t payload_rows = static_cast<std::size_t>(shape.rows);
+    const std::size_t channels = static_cast<std::size_t>(shape.channels);
+    if (payload_rows < host_adjacency_.minimum_payload_rows()) {
+      throw py::value_error("values do not contain every adjacency payload row");
+    }
+
+    const float* importance_data = nullptr;
+    if (!importance.is_none()) {
+      check_torch_float32_tensor(torch, importance, "importance", device_index_);
+      const std::vector<py::ssize_t> importance_shape = torch_shape(importance);
+      if (importance_shape.size() != 1 || importance_shape[0] != shape.rows) {
+        throw py::value_error("importance must have shape (P,)");
+      }
+      importance_data = reinterpret_cast<const float*>(torch_data_ptr(importance));
+    }
+    const svo::VoxelLossOptions options = voxel_loss_options_from_python(
+        penalty,
+        huber_delta,
+        axis_weights,
+        reduction,
+        sample_count,
+        seed);
+    py::object grad_values = torch.attr("zeros_like")(values);
+
+    CudaDeviceGuard guard(device_index_);
+    const auto* values_data =
+        reinterpret_cast<const float*>(torch_data_ptr(values));
+    const auto* grad_loss_data =
+        reinterpret_cast<const float*>(torch_data_ptr(grad_loss));
+    const auto* normalizer_data =
+        reinterpret_cast<const float*>(torch_data_ptr(normalizer));
+    auto* grad_values_data =
+        reinterpret_cast<float*>(torch_data_ptr(grad_values));
+    const svo::CudaStreamHandle stream = torch_current_stream(torch, values);
+    {
+      py::gil_scoped_release release;
+      svo::voxel_neighbor_loss_backward_cuda(
+          view_,
+          values_data,
+          importance_data,
+          grad_loss_data,
+          normalizer_data,
+          grad_values_data,
+          payload_rows,
+          channels,
+          options,
+          stream);
+    }
+    return grad_values;
+  }
+
+ private:
+  void refresh_view() noexcept {
+    view_ = svo::VoxelAdjacencyDeviceView{
+        device_sources_.data(),
+        device_destinations_.data(),
+        device_weights_.data(),
+        device_axes_.data(),
+        host_adjacency_.num_edges(),
+        host_adjacency_.minimum_payload_rows()};
+  }
+
+  svo::VoxelAdjacency host_adjacency_;
+  int device_index_ = 0;
+  svo::DeviceBuffer<std::uint32_t> device_sources_;
+  svo::DeviceBuffer<std::uint32_t> device_destinations_;
+  svo::DeviceBuffer<float> device_weights_;
+  svo::DeviceBuffer<std::uint8_t> device_axes_;
+  svo::VoxelAdjacencyDeviceView view_;
+};
+
 class CudaOctreeOwner {
  public:
   explicit CudaOctreeOwner(const svo::Octree& host_octree)
@@ -1124,6 +1492,15 @@ class CudaOctreeOwner {
 
   CudaCoarseOccupancyOwner coarse_occupancy(int resolution) const {
     return CudaCoarseOccupancyOwner(host_octree_, resolution, device_index_);
+  }
+
+  CudaVoxelAdjacencyOwner voxel_adjacency() const {
+    svo::VoxelAdjacency adjacency;
+    {
+      py::gil_scoped_release release;
+      adjacency = svo::build_voxel_adjacency(host_octree_);
+    }
+    return CudaVoxelAdjacencyOwner(std::move(adjacency), device_index_);
   }
 
   py::object query(py::object points, bool return_payload_indices) const {
@@ -2074,6 +2451,20 @@ PYBIND11_MODULE(_svo, module) {
       .value("Wide4", svo::BranchingMode::Wide4)
       .export_values();
 
+  py::class_<svo::VoxelAdjacency>(
+      module,
+      "VoxelAdjacency",
+      "Immutable CPU face adjacency derived from an Octree8 topology.")
+      .def_property_readonly("num_edges", &svo::VoxelAdjacency::num_edges)
+      .def_property_readonly("num_leaves", &svo::VoxelAdjacency::num_leaves)
+      .def_property_readonly("memory_bytes", &svo::VoxelAdjacency::memory_bytes)
+      .def_property_readonly(
+          "topology_signature",
+          &svo::VoxelAdjacency::topology_signature)
+      .def_property_readonly(
+          "device",
+          [](const svo::VoxelAdjacency&) { return std::string("cpu"); });
+
   py::class_<svo::CameraIntrinsics>(module, "CameraIntrinsics")
       .def(
           py::init<int, int, float, float, float, float>(),
@@ -2478,6 +2869,66 @@ keep octree topology resident on the GPU.
       .def("__repr__", &octree_repr);
 
 #if SVO_ENABLE_CUDA
+  py::class_<CudaVoxelAdjacencyOwner>(
+      module,
+      "CudaVoxelAdjacency",
+      "Immutable CUDA-resident face adjacency derived from an Octree8 topology.")
+      .def_property_readonly(
+          "num_edges",
+          &CudaVoxelAdjacencyOwner::num_edges)
+      .def_property_readonly(
+          "num_leaves",
+          &CudaVoxelAdjacencyOwner::num_leaves)
+      .def_property_readonly(
+          "memory_bytes",
+          &CudaVoxelAdjacencyOwner::memory_bytes)
+      .def_property_readonly(
+          "topology_signature",
+          &CudaVoxelAdjacencyOwner::topology_signature)
+      .def_property_readonly(
+          "device",
+          [](const CudaVoxelAdjacencyOwner&) { return std::string("cuda"); })
+      .def_property_readonly(
+          "device_index",
+          &CudaVoxelAdjacencyOwner::device_index)
+      .def(
+          "to",
+          [](const CudaVoxelAdjacencyOwner& adjacency, const std::string& device) -> py::object {
+            if (device == "cuda") {
+              return py::cast(&adjacency, py::return_value_policy::reference);
+            }
+            if (device == "cpu") {
+              return py::cast(adjacency.host_adjacency());
+            }
+            throw py::value_error("device must be 'cpu' or 'cuda'");
+          },
+          py::arg("device"))
+      .def(
+          "_loss_forward_torch",
+          &CudaVoxelAdjacencyOwner::loss_forward_torch,
+          py::arg("values"),
+          py::arg("importance"),
+          py::arg("penalty"),
+          py::arg("huber_delta"),
+          py::arg("axis_weights"),
+          py::arg("reduction"),
+          py::arg("sample_count"),
+          py::arg("seed"))
+      .def(
+          "_loss_backward_torch",
+          &CudaVoxelAdjacencyOwner::loss_backward_torch,
+          py::arg("values"),
+          py::arg("importance"),
+          py::arg("grad_loss"),
+          py::arg("normalizer"),
+          py::arg("penalty"),
+          py::arg("huber_delta"),
+          py::arg("axis_weights"),
+          py::arg("reduction"),
+          py::arg("sample_count"),
+          py::arg("seed"))
+      .def("_release", &CudaVoxelAdjacencyOwner::release);
+
   py::class_<svo::RenderIntervalBuffer, std::shared_ptr<svo::RenderIntervalBuffer>>(
       module,
       "_RenderIntervalBuffer",
@@ -2792,6 +3243,10 @@ Returns:
           R"pbdoc(
 Build a CUDA-resident coarse occupancy grid for debug/benchmark rendering.
 )pbdoc")
+      .def(
+          "_build_voxel_adjacency",
+          &CudaOctreeOwner::voxel_adjacency,
+          "Build and upload immutable face adjacency for this topology.")
       .def("_release", &CudaOctreeOwner::release)
       .def("__repr__", &cuda_octree_repr);
 
@@ -2801,6 +3256,33 @@ Build a CUDA-resident coarse occupancy grid for debug/benchmark rendering.
       .def_property_readonly("device_index", &CudaCoarseOccupancyOwner::device_index)
       .def("_release", &CudaCoarseOccupancyOwner::release);
 #endif
+
+  module.def(
+      "_build_voxel_adjacency_cpu",
+      [](const svo::Octree& tree) {
+        svo::VoxelAdjacency adjacency;
+        {
+          py::gil_scoped_release release;
+          adjacency = svo::build_voxel_adjacency(tree);
+        }
+        return adjacency;
+      },
+      py::arg("tree"),
+      "Build immutable CPU face adjacency for an Octree8 topology.");
+
+  module.def(
+      "_voxel_neighbor_loss_cpu",
+      &voxel_neighbor_loss_cpu_binding,
+      py::arg("adjacency"),
+      py::arg("values"),
+      py::arg("importance") = py::none(),
+      py::arg("penalty") = "l2",
+      py::arg("huber_delta") = 0.1,
+      py::arg("axis_weights") = py::make_tuple(1.0, 1.0, 1.0),
+      py::arg("reduction") = "mean",
+      py::arg("sample_count") = 0,
+      py::arg("seed") = 0,
+      "Evaluate a CPU NumPy voxel-neighbor loss.");
 
   module.def(
       "_save_svo",

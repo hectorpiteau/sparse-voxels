@@ -75,12 +75,6 @@ class CudaNerfDataset:
     pixels_per_image: int
 
 
-@dataclass(frozen=True)
-class TvEdges:
-    src: Any
-    dst: Any
-
-
 def _png_chunk(tag: bytes, payload: bytes) -> bytes:
     checksum = zlib.crc32(tag + payload) & 0xFFFFFFFF
     return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", checksum)
@@ -532,86 +526,35 @@ def ray_color_regularization_enabled(args: argparse.Namespace) -> bool:
     return args.ray_color_weight > 0.0
 
 
-def build_leaf_tv_edges(tree: Any) -> tuple[np.ndarray, np.ndarray]:
-    coord_min, depths, _payload_indices = tree.leaf_specs
-    coord_min = np.asarray(coord_min, dtype=np.int64)
-    depths = np.asarray(depths, dtype=np.int64)
-    if coord_min.size == 0:
-        empty = np.empty(0, dtype=np.int64)
-        return empty, empty
-
-    sizes = 1 << (int(tree.max_depth) - depths)
-    src: list[int] = []
-    dst: list[int] = []
-    for axis in range(3):
-        low_faces: dict[int, list[int]] = {}
-        high_faces: dict[int, list[int]] = {}
-        for leaf_index, coord in enumerate(coord_min):
-            size = int(sizes[leaf_index])
-            low_faces.setdefault(int(coord[axis]), []).append(leaf_index)
-            high_faces.setdefault(int(coord[axis] + size), []).append(leaf_index)
-
-        other_axes = [other_axis for other_axis in range(3) if other_axis != axis]
-        for face_coord, left_leaves in high_faces.items():
-            right_leaves = low_faces.get(face_coord)
-            if right_leaves is None:
-                continue
-            for left in left_leaves:
-                left_min = coord_min[left]
-                left_max = left_min + sizes[left]
-                for right in right_leaves:
-                    right_min = coord_min[right]
-                    right_max = right_min + sizes[right]
-                    overlaps = [
-                        min(int(left_max[other_axis]), int(right_max[other_axis]))
-                        - max(int(left_min[other_axis]), int(right_min[other_axis]))
-                        for other_axis in other_axes
-                    ]
-                    if overlaps[0] > 0 and overlaps[1] > 0:
-                        src.append(left)
-                        dst.append(right)
-
-    return np.asarray(src, dtype=np.int64), np.asarray(dst, dtype=np.int64)
-
-
-def make_tv_edges(torch: Any, tree: Any, device: str) -> TvEdges:
+def make_tv_adjacency(tree: Any) -> Any:
     start = time.perf_counter()
-    src, dst = build_leaf_tv_edges(tree)
-    edges = TvEdges(
-        src=torch.as_tensor(src, device=device, dtype=torch.long),
-        dst=torch.as_tensor(dst, device=device, dtype=torch.long),
-    )
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    adjacency = svo.build_voxel_adjacency(tree)
     elapsed_ms = (time.perf_counter() - start) * 1000.0
-    print(f"tv_edges built edges={src.size} leaves={tree.num_leaves} build_ms={elapsed_ms:.3f}")
-    return edges
+    print(
+        "tv_adjacency built "
+        f"edges={adjacency.num_edges} leaves={adjacency.num_leaves} "
+        f"memory_mb={adjacency.memory_bytes / (1024.0 * 1024.0):.3f} "
+        f"build_ms={elapsed_ms:.3f}"
+    )
+    return adjacency
 
 
-def maybe_make_tv_edges(torch: Any, tree: Any, device: str, max_build_leaves: int) -> TvEdges | None:
+def maybe_make_tv_adjacency(tree: Any, max_build_leaves: int) -> Any | None:
     leaf_count = int(tree.num_leaves)
     if max_build_leaves > 0 and leaf_count > max_build_leaves:
         print(
-            "tv_edges skipped "
+            "tv_adjacency skipped "
             f"leaves={leaf_count} max_build_leaves={max_build_leaves}; "
             "increase --tv-max-build-leaves or set it to 0 to force a full rebuild"
         )
         return None
-    return make_tv_edges(torch, tree, device)
+    return make_tv_adjacency(tree)
 
 
-def sample_tv_edges(torch: Any, tv_edges: TvEdges, edge_samples: int) -> TvEdges:
-    edge_count = tv_edges.src.numel()
-    if edge_samples <= 0 or edge_samples >= edge_count:
-        return tv_edges
-    indices = torch.randint(edge_count, (edge_samples,), device=tv_edges.src.device)
-    return TvEdges(src=tv_edges.src[indices], dst=tv_edges.dst[indices])
-
-
-def active_tv_edge_count(tv_edges: TvEdges | None, edge_samples: int) -> int:
-    if tv_edges is None:
+def active_tv_edge_count(tv_adjacency: Any | None, edge_samples: int) -> int:
+    if tv_adjacency is None:
         return 0
-    edge_count = int(tv_edges.src.numel())
+    edge_count = int(tv_adjacency.num_edges)
     if edge_samples <= 0:
         return edge_count
     return min(edge_count, edge_samples)
@@ -621,22 +564,38 @@ def octree_tv_loss(
     torch: Any,
     sigma: Any,
     color: Any,
-    tv_edges: TvEdges,
+    tv_adjacency: Any,
     *,
     sigma_weight: float,
     color_weight: float,
     edge_samples: int,
+    penalty: str,
+    huber_delta: float,
+    seed: int,
 ) -> Any:
     loss = sigma.new_zeros(())
-    if tv_edges.src.numel() == 0:
+    if tv_adjacency.num_edges == 0:
         return loss
-    tv_edges = sample_tv_edges(torch, tv_edges, edge_samples)
+    sample_count = None if edge_samples <= 0 else edge_samples
     if sigma_weight > 0.0:
-        loss = loss + float(sigma_weight) * (sigma[tv_edges.src] - sigma[tv_edges.dst]).square().mean()
+        loss = loss + float(sigma_weight) * svo.voxel_neighbor_loss(
+            tv_adjacency,
+            sigma,
+            penalty=penalty,
+            huber_delta=huber_delta,
+            sample_count=sample_count,
+            seed=seed,
+        )
     if color_weight > 0.0:
-        density_weight = ((sigma[tv_edges.src] + sigma[tv_edges.dst]) * 0.5).detach()
-        color_diff = (color[tv_edges.src] - color[tv_edges.dst]).square().sum(dim=-1)
-        loss = loss + float(color_weight) * (density_weight * color_diff).mean()
+        loss = loss + float(color_weight) * svo.voxel_neighbor_loss(
+            tv_adjacency,
+            color,
+            penalty=penalty,
+            huber_delta=huber_delta,
+            importance=sigma.detach(),
+            sample_count=sample_count,
+            seed=seed,
+        )
     return loss
 
 
@@ -866,7 +825,11 @@ def train(args: argparse.Namespace) -> None:
     print(f"svo created with root_bounds={root_bounds.tolist()}")
 
     cuda_tree = tree.to("cuda")
-    tv_edges = maybe_make_tv_edges(torch, cuda_tree, device, args.tv_max_build_leaves) if tv_regularization_enabled(args) else None
+    tv_adjacency = (
+        maybe_make_tv_adjacency(cuda_tree, args.tv_max_build_leaves)
+        if tv_regularization_enabled(args)
+        else None
+    )
     raw_sigma, raw_color = make_parameters(torch, cuda_tree.num_leaves, device)
     optimizer = make_optimizer(torch, raw_sigma, raw_color, args.learning_rate)
 
@@ -952,7 +915,7 @@ def train(args: argparse.Namespace) -> None:
 
         tv_loss = sigma.new_zeros(())
         tv_ms = 0.0
-        if tv_edges is not None:
+        if tv_adjacency is not None:
             if should_log and torch.cuda.is_available():
                 torch.cuda.synchronize()
             tv_start = time.perf_counter()
@@ -960,10 +923,13 @@ def train(args: argparse.Namespace) -> None:
                 torch,
                 sigma,
                 color,
-                tv_edges,
+                tv_adjacency,
                 sigma_weight=args.tv_sigma_weight,
                 color_weight=args.tv_color_weight,
                 edge_samples=args.tv_edge_samples,
+                penalty=args.tv_penalty,
+                huber_delta=args.tv_huber_delta,
+                seed=args.seed + step,
             )
             if should_log:
                 if torch.cuda.is_available():
@@ -984,7 +950,7 @@ def train(args: argparse.Namespace) -> None:
                 f"ray_color={ray_color_value:.6f} tv={tv_value:.6f} psnr={psnr_from_mse(photo_mse):.2f}dB "
                 f"leaves={cuda_tree.num_leaves} nodes={cuda_tree.num_nodes} render_ms={render_ms:.3f} "
                 f"ray_color_ms={ray_color_ms:.3f} "
-                f"tv_edges={active_tv_edge_count(tv_edges, args.tv_edge_samples)} tv_ms={tv_ms:.3f}"
+                f"tv_edges={active_tv_edge_count(tv_adjacency, args.tv_edge_samples)} tv_ms={tv_ms:.3f}"
             )
 
         if args.save_every > 0 and (step == 1 or step % args.save_every == 0):
@@ -1022,8 +988,8 @@ def train(args: argparse.Namespace) -> None:
                 f"deferred={stats['deferred_split_leaves']} "
                 f"prune={stats['pruned_leaves']} merge={stats['merged_groups']}"
             )
-            tv_edges = (
-                maybe_make_tv_edges(torch, cuda_tree, device, args.tv_max_build_leaves)
+            tv_adjacency = (
+                maybe_make_tv_adjacency(cuda_tree, args.tv_max_build_leaves)
                 if tv_regularization_enabled(args)
                 else None
             )
@@ -1145,12 +1111,24 @@ def parse_args() -> argparse.Namespace:
         "--tv-edge-samples",
         type=int,
         default=0,
-        help="Random TV edges sampled per step; 0 uses all edges.",
+        help="Deterministically sampled TV edges per step; 0 uses all edges.",
+    )
+    parser.add_argument(
+        "--tv-penalty",
+        choices=("l1", "l2", "huber"),
+        default="huber",
+        help="Native voxel-neighbor penalty used for density and color TV.",
+    )
+    parser.add_argument(
+        "--tv-huber-delta",
+        type=float,
+        default=0.1,
+        help="Huber delta used when --tv-penalty huber is selected.",
     )
     parser.add_argument(
         "--tv-max-build-leaves",
         type=int,
-        default=20000,
+        default=0,
         help="Skip CPU TV edge rebuild above this leaf count; 0 forces rebuilding at any size.",
     )
     parser.add_argument("--log-every", type=int, default=20)
@@ -1210,6 +1188,8 @@ def main() -> None:
         raise ValueError("TV weights must be non-negative")
     if args.tv_edge_samples < 0:
         raise ValueError("tv-edge-samples must be non-negative")
+    if not math.isfinite(args.tv_huber_delta) or args.tv_huber_delta <= 0.0:
+        raise ValueError("tv-huber-delta must be finite and positive")
     if args.tv_max_build_leaves < 0:
         raise ValueError("tv-max-build-leaves must be non-negative")
     train(args)

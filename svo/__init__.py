@@ -11,6 +11,7 @@ from ._svo import BranchingMode, Camera, CameraConvention, CameraIntrinsics, Oct
 from .interpolation import sample_trilinear
 from .payload import gather_payload
 from .refinement import RefinementResult, refine_octree
+from .regularization import VoxelAdjacency, build_voxel_adjacency, voxel_neighbor_loss
 from .rendering import VolumeRenderer, ray_color_consistency_loss, render_volume
 from .serialization import LoadedSvo, load, save
 
@@ -25,6 +26,8 @@ __all__ = [
     "RefinementResult",
     "ValidationError",
     "VolumeRenderer",
+    "VoxelAdjacency",
+    "build_voxel_adjacency",
     "build_info",
     "gather_payload",
     "load",
@@ -33,6 +36,7 @@ __all__ = [
     "refine_octree",
     "render_volume",
     "ray_color_consistency_loss",
+    "voxel_neighbor_loss",
     "cuda_enabled",
 ]
 

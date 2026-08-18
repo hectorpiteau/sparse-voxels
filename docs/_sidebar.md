@@ -8,6 +8,7 @@
   * [Python API](python-api.md)
   * [C++ API](cpp-api.md)
   * [PyTorch Rendering](pytorch-rendering.md)
+  * [Voxel Regularization](voxel-regularization.md)
   * [Architecture](architecture.md)
   * [Data Layout](data-layout.md)
   * [File Format](file-format.md)

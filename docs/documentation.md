@@ -56,6 +56,7 @@ Temporary static export folders are ignored by `.gitignore`.
 - [Python API](python-api.md): Python objects, NumPy paths, and CUDA/Torch paths.
 - [C++ API](cpp-api.md): Public C++ headers, examples, and CMake usage.
 - [PyTorch Rendering](pytorch-rendering.md): CUDA tensor interop, VolumeRenderer, and autograd.
+- [Voxel Regularization](voxel-regularization.md): Native mixed-depth adjacency and voxel-domain losses.
 - [Architecture](architecture.md): Layering, ownership, repository layout, and design rules.
 - [Data Layout](data-layout.md): Node descriptors, branching modes, and payload indirection.
 - [File Format](file-format.md): Saved .svo scenes, payload arrays, and benchmark loading.

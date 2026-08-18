@@ -53,6 +53,7 @@ Current capabilities:
 - CPU and CUDA point query, camera ray generation, raycast, trilinear interpolation, and forward volume rendering.
 - CUDA/PyTorch tensor interop for query, raycast, payload gathering, interpolation, and differentiable volume rendering.
 - `svo.VolumeRenderer`, a small `torch.nn.Module` wrapper around the CUDA renderer.
+- Native mixed-depth voxel adjacency with differentiable L1, L2, and Huber payload regularization.
 - Tree-level branching modes: classic 8-way octree and experimental 4x4x4 wide nodes with local DDA raycast/render traversal.
 - Experimental CUDA compact-interval rendering via `render_strategy="intervals"` for direct-vs-interval profiling and Torch backward traversal reuse.
 - Plain versioned `.svo` scene serialization for topology plus `float32` payload arrays.
@@ -80,6 +81,7 @@ Typical use cases:
 - Render density/color payloads from camera rays.
 - Use CUDA-resident tensors without avoidable CPU-GPU transfers.
 - Optimize density/color payload tensors with PyTorch autograd.
+- Regularize neighboring voxel payloads directly, independently of pixel or ray losses.
 
 The design is inspired by Laine and Karras' sparse voxel octree work, especially
 the separation between topology, traversal, and attributes, adapted for a modern
@@ -130,6 +132,7 @@ as Markdown sources under `docs/`.
 | Python API | [docs/python-api.md](docs/python-api.md) |
 | C++ API | [docs/cpp-api.md](docs/cpp-api.md) |
 | PyTorch rendering and autograd | [docs/pytorch-rendering.md](docs/pytorch-rendering.md) |
+| Voxel adjacency and regularization | [docs/voxel-regularization.md](docs/voxel-regularization.md) |
 | Architecture and contributor guidance | [docs/architecture.md](docs/architecture.md) |
 | Octree and wide-node data layout | [docs/data-layout.md](docs/data-layout.md) |
 | Differentiability scope | [docs/differentiability.md](docs/differentiability.md) |

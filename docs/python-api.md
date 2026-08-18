@@ -16,6 +16,8 @@ svo.BranchingMode
 svo.VolumeRenderer
 svo.render_volume
 svo.refine_octree
+svo.build_voxel_adjacency
+svo.voxel_neighbor_loss
 svo.sample_trilinear
 svo.gather_payload
 svo.cuda_enabled
