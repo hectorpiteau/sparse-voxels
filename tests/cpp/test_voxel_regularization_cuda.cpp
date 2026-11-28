@@ -27,9 +27,10 @@ void require_close(double actual, double expected, double tolerance, const std::
   }
 }
 
-svo::Octree dense_depth_one_tree() {
+svo::Octree dense_two_by_two_tree(svo::BranchingMode branching = svo::BranchingMode::Octree8) {
   svo::BuildOptions options;
-  options.max_depth = 1;
+  options.branching = branching;
+  options.max_depth = branching == svo::BranchingMode::Wide4 ? 2 : 1;
   return svo::Octree::from_voxels_cpu(
       {
           {0, 0, 0},
@@ -59,9 +60,9 @@ svo::VoxelAdjacencyDeviceView device_view(
       adjacency.minimum_payload_rows()};
 }
 
-void test_forward_backward_and_stream() {
+void test_forward_backward_and_stream(svo::BranchingMode branching) {
   const svo::VoxelAdjacency adjacency =
-      svo::build_voxel_adjacency(dense_depth_one_tree());
+      svo::build_voxel_adjacency(dense_two_by_two_tree(branching));
   const std::vector<float> values{0.0f, 1.0f, 2.0f, 4.0f, 1.0f, 3.0f, 5.0f, 8.0f};
   const std::vector<float> importance{1.0f, 0.5f, 1.0f, 0.25f, 0.5f, 1.0f, 0.75f, 1.0f};
   const std::vector<float> zero_scalar{0.0f};
@@ -166,7 +167,7 @@ void test_forward_backward_and_stream() {
 
 void test_sampled_forward_is_deterministic() {
   const svo::VoxelAdjacency adjacency =
-      svo::build_voxel_adjacency(dense_depth_one_tree());
+      svo::build_voxel_adjacency(dense_two_by_two_tree());
   const std::vector<float> values{0.0f, 1.0f, 2.0f, 4.0f, 1.0f, 3.0f, 5.0f, 8.0f};
   const std::vector<float> zero_scalar{0.0f};
   const auto sources = svo::DeviceBuffer<std::uint32_t>::from_host(
@@ -213,7 +214,8 @@ void test_sampled_forward_is_deterministic() {
 }  // namespace
 
 int main() {
-  test_forward_backward_and_stream();
+  test_forward_backward_and_stream(svo::BranchingMode::Octree8);
+  test_forward_backward_and_stream(svo::BranchingMode::Wide4);
   test_sampled_forward_is_deterministic();
   return 0;
 }

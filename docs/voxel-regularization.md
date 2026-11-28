@@ -6,7 +6,7 @@ color, or arbitrary feature payloads during reconstruction.
 
 ## Build Adjacency
 
-Adjacency is explicit derived data:
+Build adjacency from an `Octree8` or `Wide4` tree.
 
 ```python
 adjacency = svo.build_voxel_adjacency(cuda_tree)
@@ -14,11 +14,21 @@ print(adjacency.num_edges, adjacency.memory_bytes)
 ```
 
 CPU trees produce CPU adjacency. CUDA trees build the same topology-derived
-graph on CPU and upload it once. The graph contains one edge for each occupied
-leaf-to-leaf face and uses physical face-area-over-center-distance weights.
+graph on CPU and upload it once. The graph connects payload rows across shared
+faces of occupied leaves. If a coarse face touches several finer leaves, each
+contact contributes its own edge, weighted by the overlapping face area divided
+by the distance between leaf centers along the face normal. Both quantities use
+the physical root bounds, including when the axis lengths differ. Contacts
+between leaves mapped to the same payload row contribute no edge.
+
+Wide4 adjacency reads the packed descriptors and payload mapping directly. It
+supports mixed-depth descriptors at even binary depths and can rebuild the
+graph after loading an existing Wide4 `.svo` file. The Wide4 voxel builder emits
+uniform-depth leaves.
 
 Splitting, pruning, and merging invalidate adjacency. Rebuild it after replacing
-the active tree:
+the active tree. With Octree8 refinement, use the tree returned by
+`svo.refine_octree`.
 
 ```python
 result = svo.refine_octree(...)
@@ -74,7 +84,8 @@ loss = svo.voxel_neighbor_loss(
 )
 ```
 
-The selected edges contain no duplicates for a given call. No edge-index tensor
+Sampling depends on the traversal order for a given tree layout. The selected
+edge indices contain no duplicates for a given call. No edge-index tensor
 or CPU-GPU transfer is created per optimization step.
 
 CUDA backward uses atomic accumulation when several edges update the same
@@ -83,7 +94,6 @@ point bits may vary between executions.
 
 ## Current Limits
 
-- Adjacency currently supports `Octree8` only.
 - Missing children and root boundaries do not create virtual neighbors.
 - Adjacency is derived and is not stored in `.svo` files.
 - CUDA regularization supports float32 payloads.

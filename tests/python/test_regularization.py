@@ -25,6 +25,16 @@ def _dense_depth_one_tree() -> svo.Octree:
     )
 
 
+def _remapped_tree(branching: str, payload_indices: tuple[int, ...] = (4, 1, 3, 0, 2)) -> svo.Octree:
+    return svo.Octree.from_voxels(
+        np.array([[3, 2, 1], [4, 2, 1], [4, 3, 1], [4, 3, 2], [6, 3, 2]], dtype=np.int32),
+        max_depth=4,
+        root_bounds=np.array([[-2, -4, -8], [14, 28, 56]], dtype=np.float32),
+        payload_indices=np.array(payload_indices, dtype=np.int32),
+        branching=branching,
+    )
+
+
 def _torch_cuda():
     torch = pytest.importorskip("torch")
     if not svo.cuda_enabled():
@@ -69,6 +79,24 @@ def test_mixed_depth_adjacency_and_topology_signature() -> None:
     assert adjacency.num_leaves == 5
     assert adjacency.num_edges == 8
     assert adjacency.topology_signature != svo.build_voxel_adjacency(_dense_depth_one_tree()).topology_signature
+
+
+def test_wide4_adjacency_survives_serialization(tmp_path) -> None:
+    tree = _remapped_tree("wide4")
+    path = tmp_path / "wide4.svo"
+    svo.save(path, tree)
+    restored = svo.build_voxel_adjacency(svo.load(path).tree)
+    wide = svo.build_voxel_adjacency(tree)
+    binary = svo.build_voxel_adjacency(_remapped_tree("octree8"))
+    remapped = svo.build_voxel_adjacency(_remapped_tree("wide4", (1, 4, 3, 0, 2)))
+    values = np.arange(10, dtype=np.float64).reshape(5, 2)
+
+    assert restored.num_edges == wide.num_edges == binary.num_edges == 3
+    assert restored.topology_signature == wide.topology_signature
+    assert wide.topology_signature != remapped.topology_signature
+    assert svo.voxel_neighbor_loss(restored, values) == pytest.approx(
+        svo.voxel_neighbor_loss(binary, values)
+    )
 
 
 def test_voxel_neighbor_loss_numpy_penalties_and_importance() -> None:
@@ -130,14 +158,6 @@ def test_voxel_neighbor_loss_rejects_invalid_inputs() -> None:
             importance=np.full(8, -1.0, dtype=np.float32),
         )
 
-    wide = svo.Octree.from_voxels(
-        np.array([[0, 0, 0]], dtype=np.int32),
-        max_depth=2,
-        branching="wide4",
-    )
-    with pytest.raises(svo.ValidationError, match="octree8"):
-        svo.build_voxel_adjacency(wide)
-
 
 def test_voxel_neighbor_loss_torch_cuda_forward_backward() -> None:
     torch = _torch_cuda()
@@ -153,6 +173,30 @@ def test_voxel_neighbor_loss_torch_cuda_forward_backward() -> None:
 
     assert loss.item() == pytest.approx(4.0, abs=1e-6)
     np.testing.assert_allclose(values.grad.cpu().numpy(), [-4.0, 4.0], atol=1e-6)
+
+
+def test_wide4_voxel_neighbor_loss_torch_cuda_parity() -> None:
+    torch = _torch_cuda()
+    values = np.arange(10, dtype=np.float32).reshape(5, 2) / 4
+    options = {"penalty": "huber", "huber_delta": 0.75, "axis_weights": (0.5, 1.5, 2.0)}
+    losses = []
+    gradients = []
+    for branching in ("octree8", "wide4"):
+        tree = _remapped_tree(branching)
+        cpu = svo.build_voxel_adjacency(tree)
+        cuda = svo.build_voxel_adjacency(tree.to("cuda"))
+        assert cuda.device == "cuda"
+        assert cuda.topology_signature == cpu.topology_signature
+
+        tensor = torch.tensor(values, device="cuda", requires_grad=True)
+        loss = svo.voxel_neighbor_loss(cuda, tensor, **options)
+        loss.backward()
+        assert loss.item() == pytest.approx(svo.voxel_neighbor_loss(cpu, values, **options), abs=1e-6)
+        losses.append(loss)
+        gradients.append(tensor.grad)
+
+    torch.testing.assert_close(*losses)
+    torch.testing.assert_close(*gradients)
 
 
 def test_voxel_neighbor_loss_torch_cuda_current_stream_and_refinement_rebuild() -> None:

@@ -4,13 +4,10 @@
 #include <array>
 #include <bit>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <numeric>
 #include <type_traits>
 #include <utility>
-
-#include <glm/common.hpp>
 
 #include <svo/Error.hpp>
 
@@ -30,7 +27,7 @@ struct TraversalCell {
   Kind kind = Kind::Missing;
   std::uint32_t index = 0;
   glm::ivec3 coord_min{};
-  int depth = 0;
+  int size = 0;
 };
 
 std::uint64_t hash_bytes(std::uint64_t hash, const void* data, std::size_t size) noexcept {
@@ -57,6 +54,20 @@ std::uint64_t topology_signature(const Octree& octree) noexcept {
     hash = hash_value(hash, bound.y);
     hash = hash_value(hash, bound.z);
   }
+  if (octree.branching() == BranchingMode::Wide4) {
+    hash = hash_value(hash, octree.branching());
+    hash = hash_value(hash, octree.num_nodes());
+    for (const WideNodeDescriptor& descriptor : octree.wide_nodes()) {
+      hash = hash_value(hash, descriptor.child_mask());
+      hash = hash_value(hash, descriptor.leaf_mask());
+      hash = hash_value(hash, descriptor.child_base());
+      hash = hash_value(hash, descriptor.payload_base());
+    }
+    for (std::uint32_t payload : octree.leaf_payload_indices()) {
+      hash = hash_value(hash, payload);
+    }
+    return hash;
+  }
   for (const LeafSpec& spec : octree.leaf_specs()) {
     hash = hash_value(hash, spec.coord_min.x);
     hash = hash_value(hash, spec.coord_min.y);
@@ -67,50 +78,27 @@ std::uint64_t topology_signature(const Octree& octree) noexcept {
   return hash;
 }
 
-std::uint32_t ranked_index(std::uint8_t mask, int child_index) noexcept {
-  const std::uint8_t lower_mask =
-      child_index == 0 ? 0u : static_cast<std::uint8_t>((1u << child_index) - 1u);
-  return static_cast<std::uint32_t>(std::popcount(static_cast<std::uint8_t>(mask & lower_mask)));
+std::uint32_t ranked_index(std::uint64_t mask, std::uint64_t child_bit) noexcept {
+  return static_cast<std::uint32_t>(std::popcount(mask & (child_bit - 1u)));
 }
 
-int child_index(int axis, int axis_bit, int first_other_bit, int second_other_bit) noexcept {
-  std::array<int, 3> bits{};
-  bits[static_cast<std::size_t>(axis)] = axis_bit;
-  int other_slot = 0;
-  for (int candidate_axis = 0; candidate_axis < 3; ++candidate_axis) {
-    if (candidate_axis == axis) {
-      continue;
-    }
-    bits[static_cast<std::size_t>(candidate_axis)] =
-        other_slot++ == 0 ? first_other_bit : second_other_bit;
-  }
-  return bits[0] | (bits[1] << 1) | (bits[2] << 2);
-}
-
+template <typename Descriptor>
 class AdjacencyBuilder {
+  static constexpr int kChildBits = std::is_same_v<Descriptor, WideNodeDescriptor> ? 2 : 1;
+  static constexpr int kSide = 1 << kChildBits;
+  static constexpr int kCoordMask = kSide - 1;
+
  public:
-  explicit AdjacencyBuilder(const Octree& octree)
+  AdjacencyBuilder(const Octree& octree, const std::vector<Descriptor>& nodes)
       : octree_(octree),
+        nodes_(nodes),
         grid_resolution_(std::uint64_t{1} << octree.max_depth()) {}
 
   VoxelAdjacency build() {
-    if (octree_.branching() != BranchingMode::Octree8) {
-      throw ValidationError("voxel adjacency currently supports only octree8 trees");
+    if (!nodes_.empty() && octree_.num_leaves() > 1 && octree_.max_depth() > 0) {
+      walk_internal(TraversalCell{
+          TraversalCell::Kind::Internal, 0u, glm::ivec3{0}, static_cast<int>(grid_resolution_)});
     }
-    if (octree_.leaf_specs().size() != octree_.leaf_payload_indices().size()) {
-      throw ValidationError("voxel adjacency requires complete leaf_specs metadata");
-    }
-    if (octree_.nodes().empty() || octree_.num_leaves() <= 1 || octree_.max_depth() == 0) {
-      return VoxelAdjacency{
-          static_cast<std::size_t>(octree_.num_leaves()),
-          topology_signature(octree_),
-          {},
-          {},
-          {},
-          {}};
-    }
-
-    walk_internal(TraversalCell{TraversalCell::Kind::Internal, 0u, glm::ivec3{0}, 0});
     return VoxelAdjacency{
         static_cast<std::size_t>(octree_.num_leaves()),
         topology_signature(octree_),
@@ -121,57 +109,59 @@ class AdjacencyBuilder {
   }
 
  private:
-  TraversalCell child(const TraversalCell& parent, int index) const {
-    const NodeDescriptor descriptor = octree_.nodes().at(parent.index);
-    const std::uint8_t bit = static_cast<std::uint8_t>(1u << index);
+  static TraversalCell child(const TraversalCell& parent, const Descriptor& descriptor, int index) {
+    const std::uint64_t bit = std::uint64_t{1} << index;
     if ((descriptor.child_mask() & bit) == 0u) {
       return {};
     }
 
-    const int child_depth = parent.depth + 1;
-    const int child_size = 1 << (octree_.max_depth() - child_depth);
-    glm::ivec3 child_coord = parent.coord_min;
-    if ((index & 1) != 0) {
-      child_coord.x += child_size;
+    const int child_size = parent.size / kSide;
+    if (child_size == 0) {
+      throw ValidationError("voxel adjacency encountered a child below the maximum tree depth");
     }
-    if ((index & 2) != 0) {
-      child_coord.y += child_size;
-    }
-    if ((index & 4) != 0) {
-      child_coord.z += child_size;
-    }
+    const glm::ivec3 offset{
+        index & kCoordMask,
+        (index >> kChildBits) & kCoordMask,
+        index >> (2 * kChildBits)};
+    const glm::ivec3 child_coord = parent.coord_min + child_size * offset;
 
     if ((descriptor.leaf_mask() & bit) != 0u) {
       return TraversalCell{
           TraversalCell::Kind::Leaf,
-          descriptor.payload_base() + ranked_index(descriptor.leaf_mask(), index),
+          descriptor.payload_base() + ranked_index(descriptor.leaf_mask(), bit),
           child_coord,
-          child_depth};
+          child_size};
     }
 
     return TraversalCell{
         TraversalCell::Kind::Internal,
-        descriptor.child_base() + ranked_index(descriptor.internal_child_mask(), index),
+        descriptor.child_base() + ranked_index(descriptor.internal_child_mask(), bit),
         child_coord,
-        child_depth};
+        child_size};
   }
 
   void walk_internal(const TraversalCell& cell) {
-    std::array<TraversalCell, 8> children;
-    for (int index = 0; index < 8; ++index) {
-      children[static_cast<std::size_t>(index)] = child(cell, index);
-      if (children[static_cast<std::size_t>(index)].kind == TraversalCell::Kind::Internal) {
-        walk_internal(children[static_cast<std::size_t>(index)]);
+    const Descriptor& descriptor = nodes_.at(cell.index);
+    const std::uint64_t occupied = descriptor.child_mask();
+    std::array<TraversalCell, kSide * kSide * kSide> children;
+    for (std::uint64_t mask = occupied; mask != 0; mask &= mask - 1) {
+      const int index = std::countr_zero(mask);
+      TraversalCell& current = children[index];
+      current = child(cell, descriptor, index);
+      if (current.kind == TraversalCell::Kind::Internal) {
+        walk_internal(current);
       }
     }
 
+    // Strides follow the packed x, y, z coordinates. Visit positive-axis
+    // neighbors once, in ascending slot order within each axis.
     for (int axis = 0; axis < 3; ++axis) {
-      for (int second = 0; second < 2; ++second) {
-        for (int first = 0; first < 2; ++first) {
-          emit_interface(
-              children[static_cast<std::size_t>(child_index(axis, 0, first, second))],
-              children[static_cast<std::size_t>(child_index(axis, 1, first, second))],
-              axis);
+      const int stride = 1 << (axis * kChildBits);
+      const int axis_mask = kCoordMask * stride;
+      for (std::uint64_t mask = occupied; mask != 0; mask &= mask - 1) {
+        const int index = std::countr_zero(mask);
+        if ((index & axis_mask) != axis_mask) {
+          emit_interface(children[index], children[index + stride], axis);
         }
       }
     }
@@ -181,50 +171,31 @@ class AdjacencyBuilder {
     if (lower.kind == TraversalCell::Kind::Missing || upper.kind == TraversalCell::Kind::Missing) {
       return;
     }
-    if (lower.kind == TraversalCell::Kind::Leaf && upper.kind == TraversalCell::Kind::Leaf) {
-      emit_edge(lower.index, upper.index, axis);
+    const bool lower_internal = lower.kind == TraversalCell::Kind::Internal;
+    const bool upper_internal = upper.kind == TraversalCell::Kind::Internal;
+    if (!lower_internal && !upper_internal) {
+      emit_edge(lower, upper, axis);
       return;
     }
 
-    if (lower.kind == TraversalCell::Kind::Leaf) {
-      for (int second = 0; second < 2; ++second) {
-        for (int first = 0; first < 2; ++first) {
-          emit_interface(
-              lower,
-              child(upper, child_index(axis, 0, first, second)),
-              axis);
-        }
-      }
-      return;
-    }
-    if (upper.kind == TraversalCell::Kind::Leaf) {
-      for (int second = 0; second < 2; ++second) {
-        for (int first = 0; first < 2; ++first) {
-          emit_interface(
-              child(lower, child_index(axis, 1, first, second)),
-              upper,
-              axis);
-        }
-      }
-      return;
-    }
-
-    for (int second = 0; second < 2; ++second) {
-      for (int first = 0; first < 2; ++first) {
+    const Descriptor* lower_node = lower_internal ? &nodes_.at(lower.index) : nullptr;
+    const Descriptor* upper_node = upper_internal ? &nodes_.at(upper.index) : nullptr;
+    const int first_axis = axis == 0 ? 1 : 0;
+    const int second_axis = axis == 2 ? 1 : 2;
+    const int lower_face = kCoordMask << (axis * kChildBits);
+    for (int second = 0; second < kSide; ++second) {
+      for (int first = 0; first < kSide; ++first) {
+        const int tangential_index = (first << (first_axis * kChildBits)) |
+            (second << (second_axis * kChildBits));
         emit_interface(
-            child(lower, child_index(axis, 1, first, second)),
-            child(upper, child_index(axis, 0, first, second)),
+            lower_node ? child(lower, *lower_node, lower_face | tangential_index) : lower,
+            upper_node ? child(upper, *upper_node, tangential_index) : upper,
             axis);
       }
     }
   }
 
-  void emit_edge(std::uint32_t lower_leaf, std::uint32_t upper_leaf, int axis) {
-    const LeafSpec& lower = octree_.leaf_specs().at(lower_leaf);
-    const LeafSpec& upper = octree_.leaf_specs().at(upper_leaf);
-    const int lower_size = 1 << (octree_.max_depth() - lower.depth);
-    const int upper_size = 1 << (octree_.max_depth() - upper.depth);
-
+  void emit_edge(const TraversalCell& lower, const TraversalCell& upper, int axis) {
     double area = 1.0;
     for (int candidate_axis = 0; candidate_axis < 3; ++candidate_axis) {
       if (candidate_axis == axis) {
@@ -232,8 +203,8 @@ class AdjacencyBuilder {
       }
       const int overlap_min = std::max(lower.coord_min[candidate_axis], upper.coord_min[candidate_axis]);
       const int overlap_max = std::min(
-          lower.coord_min[candidate_axis] + lower_size,
-          upper.coord_min[candidate_axis] + upper_size);
+          lower.coord_min[candidate_axis] + lower.size,
+          upper.coord_min[candidate_axis] + upper.size);
       if (overlap_max <= overlap_min) {
         return;
       }
@@ -247,9 +218,9 @@ class AdjacencyBuilder {
         static_cast<double>(octree_.root_bounds()[1][axis] - octree_.root_bounds()[0][axis]) /
         static_cast<double>(grid_resolution_);
     const double lower_center =
-        static_cast<double>(lower.coord_min[axis]) + 0.5 * static_cast<double>(lower_size);
+        static_cast<double>(lower.coord_min[axis]) + 0.5 * static_cast<double>(lower.size);
     const double upper_center =
-        static_cast<double>(upper.coord_min[axis]) + 0.5 * static_cast<double>(upper_size);
+        static_cast<double>(upper.coord_min[axis]) + 0.5 * static_cast<double>(upper.size);
     const double distance = std::abs(upper_center - lower_center) * axis_scale;
     if (!(distance > 0.0)) {
       throw ValidationError("voxel adjacency encountered a non-positive leaf center distance");
@@ -260,8 +231,8 @@ class AdjacencyBuilder {
       throw ValidationError("voxel adjacency weight is outside the float32 range");
     }
 
-    const std::uint32_t source = lower.payload_index;
-    const std::uint32_t destination = upper.payload_index;
+    const std::uint32_t source = octree_.leaf_payload_indices().at(lower.index);
+    const std::uint32_t destination = octree_.leaf_payload_indices().at(upper.index);
     if (source == destination) {
       return;
     }
@@ -272,6 +243,7 @@ class AdjacencyBuilder {
   }
 
   const Octree& octree_;
+  const std::vector<Descriptor>& nodes_;
   std::uint64_t grid_resolution_ = 1;
   std::vector<std::uint32_t> sources_;
   std::vector<std::uint32_t> destinations_;
@@ -457,7 +429,22 @@ void VoxelAdjacency::validate() const {
 }
 
 VoxelAdjacency build_voxel_adjacency(const Octree& octree) {
-  return AdjacencyBuilder{octree}.build();
+  if (octree.max_depth() < 0 || octree.max_depth() >= std::numeric_limits<int>::digits) {
+    throw ValidationError("voxel adjacency grid resolution exceeds the supported depth range");
+  }
+  switch (octree.branching()) {
+    case BranchingMode::Octree8:
+      if (octree.leaf_specs().size() != octree.leaf_payload_indices().size()) {
+        throw ValidationError("voxel adjacency requires complete leaf_specs metadata");
+      }
+      return AdjacencyBuilder{octree, octree.nodes()}.build();
+    case BranchingMode::Wide4:
+      if (octree.max_depth() % 2 != 0) {
+        throw ValidationError("wide4 trees require an even max_depth");
+      }
+      return AdjacencyBuilder{octree, octree.wide_nodes()}.build();
+  }
+  throw ValidationError("unsupported branching mode for voxel adjacency");
 }
 
 float voxel_neighbor_loss_float(
