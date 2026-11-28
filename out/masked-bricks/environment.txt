@@ -1,0 +1,5 @@
+                              12th Gen Intel(R) Core(TM) i7-12700KF
+g++ (Ubuntu 11.5.0-1ubuntu1~24.04.1) 11.5.0
+84f9234883040f75ef0dd8ea74174c60a7b0b74d2abed82696fde90a7c54864d lego.svo
+82d46cfbd405d7da8562b6fa75b6fb0631a3f941adf66f0c023acb8bf9ea273a transforms_train.json
+Benchmark CPU affinity request: 2

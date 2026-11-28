@@ -1,11 +1,11 @@
 #include <svo/Query.hpp>
 
 #include <bit>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <vector>
+
+#include "PointQueryInternal.hpp"
 
 namespace svo {
 namespace {
@@ -48,32 +48,15 @@ int prefix_rank(std::uint64_t mask, int child_index) noexcept {
   return count_bits(mask & lower_mask);
 }
 
-bool contains_point(const RootBounds& bounds, const glm::vec3& point) noexcept {
-  return point.x >= bounds[0].x && point.y >= bounds[0].y && point.z >= bounds[0].z &&
-         point.x < bounds[1].x && point.y < bounds[1].y && point.z < bounds[1].z;
-}
-
-glm::ivec3 point_to_voxel_coord(const Octree& octree, const glm::vec3& point) noexcept {
-  const RootBounds& bounds = octree.root_bounds();
-  const glm::vec3 extent = bounds[1] - bounds[0];
-  const glm::vec3 normalized = (point - bounds[0]) / extent;
-  const float scale = static_cast<float>(static_cast<std::uint32_t>(1u) << octree.max_depth());
-
-  return glm::ivec3{
-      static_cast<int>(std::floor(normalized.x * scale)),
-      static_cast<int>(std::floor(normalized.y * scale)),
-      static_cast<int>(std::floor(normalized.z * scale))};
-}
-
 void add_stat(std::uint64_t& field, std::uint64_t value = 1) noexcept {
   field += value;
 }
 
-std::int32_t query_single_point(
+std::int32_t query_octree_voxel(
     const Octree& octree,
-    const glm::vec3& point,
+    const glm::ivec3& voxel,
     const QueryOptions& options) noexcept {
-  if (!contains_point(octree.root_bounds(), point) || octree.nodes().empty()) {
+  if (octree.nodes().empty()) {
     return -1;
   }
 
@@ -86,7 +69,6 @@ std::int32_t query_single_point(
         : 0;
   }
 
-  const glm::ivec3 voxel = point_to_voxel_coord(octree, point);
   std::size_t node_index = 0;
   int depth_remaining = octree.max_depth();
 
@@ -124,11 +106,11 @@ std::int32_t query_single_point(
   }
 }
 
-std::int32_t query_single_point_wide(
+std::int32_t query_wide_voxel(
     const Octree& octree,
-    const glm::vec3& point,
+    const glm::ivec3& voxel,
     const QueryOptions& options) noexcept {
-  if (!contains_point(octree.root_bounds(), point) || octree.wide_nodes().empty()) {
+  if (octree.wide_nodes().empty()) {
     return -1;
   }
 
@@ -141,7 +123,6 @@ std::int32_t query_single_point_wide(
         : 0;
   }
 
-  const glm::ivec3 voxel = point_to_voxel_coord(octree, point);
   std::size_t node_index = 0;
   int depth_remaining = octree.max_depth();
 
@@ -185,6 +166,13 @@ std::int32_t query_single_point_wide(
 
 }  // namespace
 
+std::int32_t detail::query_voxel_in_tree(
+    const Octree& octree, const glm::ivec3& voxel, const QueryOptions& options) noexcept {
+  return octree.branching() == BranchingMode::Wide4
+      ? query_wide_voxel(octree, voxel, options)
+      : query_octree_voxel(octree, voxel, options);
+}
+
 std::vector<std::int32_t> query_points(
     const Octree& octree,
     const std::vector<glm::vec3>& points,
@@ -193,9 +181,14 @@ std::vector<std::int32_t> query_points(
   results.reserve(points.size());
 
   for (const glm::vec3& point : points) {
-    results.push_back(octree.branching() == BranchingMode::Wide4
-        ? query_single_point_wide(octree, point, options)
-        : query_single_point(octree, point, options));
+    if (!detail::contains_point(octree.root_bounds(), point) || octree.num_nodes() == 0) {
+      results.push_back(-1);
+      continue;
+    }
+    const glm::ivec3 voxel = octree.max_depth() == 0
+        ? glm::ivec3{0}
+        : detail::point_to_voxel_coord(octree.root_bounds(), point, 1u << octree.max_depth());
+    results.push_back(detail::query_voxel_in_tree(octree, voxel, options));
   }
 
   return results;

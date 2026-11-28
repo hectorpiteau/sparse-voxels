@@ -4,6 +4,7 @@
 #include <svo/DeviceBuffer.hpp>
 #include <svo/Error.hpp>
 #include <svo/Interpolation.hpp>
+#include <svo/MaskedBricks.hpp>
 #include <svo/Math.hpp>
 #include <svo/Octree.hpp>
 #include <svo/Query.hpp>
