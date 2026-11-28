@@ -40,9 +40,11 @@ by a shared octree prefix. Shifting a key right by three bits drops the
 finest child slot. The function accepts coordinates in `[0, 2^21)` per axis
 and returns a `std::uint64_t` key with 63 usable bits.
 `svo::morton_decode_3d(std::uint64_t)` recovers the original coordinate.
-Both functions are `constexpr` and throw `svo::ValidationError` for inputs
-outside their ranges. The builder supports grid depths up to 30 by sorting
-on the upper coordinate bits first, followed by the low 21 bits per axis.
+Encoding is `constexpr`. Decoding is `constexpr` when GLM enables
+`constexpr` vector constructors, as it does in the default build. Both
+functions throw `svo::ValidationError` for inputs outside their ranges.
+The builder supports grid depths up to 30 by sorting on the upper coordinate
+bits first, followed by the low 21 bits per axis.
 
 Wide4 uses its own child-slot order. Adaptive Octree8 keeps the leaf-spec
 builder's ordering, which emits a node's direct leaves before descending

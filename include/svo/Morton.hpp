@@ -30,7 +30,8 @@ constexpr std::uint64_t morton_encode_3d(const glm::ivec3& coordinate) {
 }
 
 /// Recover the coordinates from a 63-bit Morton code.
-constexpr glm::ivec3 morton_decode_3d(std::uint64_t code) {
+/// This function is constexpr when GLM's vector constructors are constexpr.
+inline GLM_CONSTEXPR glm::ivec3 morton_decode_3d(std::uint64_t code) {
   if ((code >> (3 * kMortonBitsPerAxis)) != 0) {
     throw ValidationError("3D Morton codes must be in [0, 2^63)");
   }

@@ -50,13 +50,23 @@ jobs:
         run: uv run --extra test python -m pytest tests/python -q
 
   cmake-cpu:
-    name: CMake CPU tests
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: CMake CPU tests
+            cxxflags: ""
+          - name: CMake CPU tests (GLM intrinsics)
+            cxxflags: -DGLM_FORCE_INTRINSICS
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Configure
+        env:
+          CXXFLAGS: ${{ matrix.cxxflags }}
         run: cmake -S . -B build-cpu -DSVO_ENABLE_CUDA=OFF -DSVO_BUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build-cpu --config Release -j2

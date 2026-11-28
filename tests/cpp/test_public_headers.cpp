@@ -23,7 +23,7 @@ static_assert(_MSVC_LANG >= 202002L, "svo public headers must be compiled as C++
 static_assert(__cplusplus >= 202002L, "svo public headers must be compiled as C++20 or newer");
 #endif
 
-constexpr bool morton_matches_octree_child_slots() {
+GLM_CONSTEXPR bool morton_codes_match_expected_values() {
   for (int slot = 0; slot < 8; ++slot) {
     const glm::ivec3 child{slot & 1, (slot >> 1) & 1, (slot >> 2) & 1};
     if (svo::morton_encode_3d(child) != static_cast<std::uint64_t>(slot) ||
@@ -31,20 +31,25 @@ constexpr bool morton_matches_octree_child_slots() {
       return false;
     }
   }
-  return true;
+  const glm::ivec3 max_coordinate{(1 << 21) - 1};
+  const glm::ivec3 sample{197, 1 << 20, 55};
+  return svo::morton_encode_3d({1, 0, 0}) < svo::morton_encode_3d({0, 0, 1}) &&
+         svo::morton_encode_3d({1, 1, 1}) < svo::morton_encode_3d({2, 0, 0}) &&
+         svo::morton_encode_3d(max_coordinate) == (std::uint64_t{1} << 63) - 1 &&
+         svo::morton_decode_3d(0) == glm::ivec3{0, 0, 0} &&
+         svo::morton_decode_3d(std::uint64_t{1} << 62) == glm::ivec3{0, 0, 1 << 20} &&
+         svo::morton_decode_3d(svo::morton_encode_3d(sample)) == sample;
 }
 
-static_assert(morton_matches_octree_child_slots());
-static_assert(svo::morton_encode_3d({1, 0, 0}) < svo::morton_encode_3d({0, 0, 1}));
-static_assert(svo::morton_encode_3d({1, 1, 1}) < svo::morton_encode_3d({2, 0, 0}));
-static_assert(svo::morton_encode_3d({(1 << 21) - 1, (1 << 21) - 1, (1 << 21) - 1}) ==
-              (std::uint64_t{1} << 63) - 1);
-static_assert(svo::morton_decode_3d(0) == glm::ivec3{0, 0, 0});
-static_assert(svo::morton_decode_3d(std::uint64_t{1} << 62) == glm::ivec3{0, 0, 1 << 20});
-static_assert(svo::morton_decode_3d(svo::morton_encode_3d({197, 1 << 20, 55})) ==
-              glm::ivec3{197, 1 << 20, 55});
+#if GLM_HAS_CONSTEXPR
+static_assert(morton_codes_match_expected_values());
+#endif
 
 int main() {
+  if (!morton_codes_match_expected_values()) {
+    return 1;
+  }
+
   for (const glm::ivec3 invalid : {glm::ivec3{-1, 0, 0}, glm::ivec3{0, 1 << 21, 0}}) {
     try {
       (void)svo::morton_encode_3d(invalid);
