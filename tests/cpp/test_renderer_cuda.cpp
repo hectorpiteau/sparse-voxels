@@ -262,7 +262,8 @@ svo::RenderBatch compare_intervals_to_direct(
     const std::vector<glm::vec3>& directions,
     const std::vector<float>& sigma,
     const std::vector<float>& color,
-    const svo::RenderOptions& options = {}) {
+    const svo::RenderOptions& options = {},
+    std::size_t* interval_count = nullptr) {
   auto device_payload_indices =
       svo::DeviceBuffer<std::uint32_t>::from_host(octree.leaf_payload_indices(), svo::Device::CUDA);
   auto device_origins = svo::DeviceBuffer<glm::vec3>::from_host(origins, svo::Device::CUDA);
@@ -364,6 +365,9 @@ svo::RenderBatch compare_intervals_to_direct(
       require_close(interval_depth_host[index], direct.depth[index], 2.0e-5f, "interval depth should match direct");
     }
     require_close(interval_opacity_host[index], direct.opacity[index], 2.0e-5f, "interval opacity should match direct");
+  }
+  if (interval_count != nullptr) {
+    *interval_count = intervals.interval_count;
   }
   return direct;
 }
@@ -754,6 +758,44 @@ void test_interval_forward_matches_direct_wide4() {
   const std::vector<float> sigma{1.0f, 2.0f, 3.0f};
   const std::vector<float> color{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
   compare_intervals_to_direct(octree, origins, directions, sigma, color);
+}
+
+void test_wide_axis_aligned_ray_on_stationary_plane() {
+  svo::BuildOptions options;
+  options.max_depth = 6;
+  options.branching = svo::BranchingMode::Wide4;
+  options.root_bounds = {glm::vec3{-0.367f, -0.277f, 0.134f}, glm::vec3{1.812f, 0.071f, 2.287f}};
+  const auto tree = svo::Octree::from_voxels_cpu({{30, 3, 26}}, options);
+  const glm::vec3 origin{-0.217193663f, -0.26068753f, 1.02547646f};
+  std::size_t interval_count = 0;
+  const auto result = compare_intervals_to_direct(
+      tree, {origin}, {{1.0f, 0.0f, 0.0f}}, {200.0f}, {1.0f, 0.0f, 0.0f}, {}, &interval_count);
+  const float cell_width = (options.root_bounds[1].x - options.root_bounds[0].x) / 64.0f;
+  const float opacity = 1.0f - std::exp(-200.0f * cell_width);
+  require_close(result.opacity[0], opacity, 2.0e-5f, "stationary-plane CUDA Wide4 opacity");
+  require_vec_close(result.rgb[0], {opacity, 0.0f, 0.0f}, 2.0e-5f, "stationary-plane CUDA Wide4 RGB");
+  require_close(
+      result.depth[0], options.root_bounds[0].x + 30.5f * cell_width - origin.x,
+      2.0e-5f, "stationary-plane CUDA Wide4 depth");
+  require(interval_count == 1, "stationary-plane CUDA Wide4 ray should emit one interval");
+}
+
+void test_wide_axis_aligned_ray_below_stationary_plane() {
+  svo::BuildOptions options;
+  options.max_depth = 4;
+  options.branching = svo::BranchingMode::Wide4;
+  const auto tree = svo::Octree::from_voxels_cpu({{3, 0, 0}}, options);
+  const std::vector<glm::vec3> origins{{0.25f - 2.0e-7f, -1.0f, 0.03f}, {0.25f, -1.0f, 0.03f}};
+  const std::vector<glm::vec3> directions(2, {0.0f, 1.0f, 0.0f});
+  std::size_t interval_count = 0;
+  const auto result = compare_intervals_to_direct(
+      tree, origins, directions, {1.0f}, {1.0f, 0.0f, 0.0f}, {}, &interval_count);
+  require_close(
+      result.opacity[0], 1.0f - std::exp(-1.0f / 16.0f), 2.0e-5f, "lower-side CUDA Wide4 opacity");
+  require_close(result.depth[0], 1.0f + 0.5f / 16.0f, 2.0e-5f, "lower-side CUDA Wide4 depth");
+  require(
+      result.opacity[1] == 0.0f && std::isinf(result.depth[1]), "CUDA stationary plane should select the upper cell");
+  require(interval_count == 1, "only the lower-side CUDA Wide4 ray should emit an interval");
 }
 
 void test_interval_forward_handles_more_than_fixed_segment_cache() {
@@ -1148,6 +1190,8 @@ int main() {
   test_cuda_matches_cpu_for_sparse_tree_and_clipping();
   test_interval_forward_matches_direct_octree8();
   test_interval_forward_matches_direct_wide4();
+  test_wide_axis_aligned_ray_on_stationary_plane();
+  test_wide_axis_aligned_ray_below_stationary_plane();
   test_interval_forward_handles_more_than_fixed_segment_cache();
   test_interval_backward_matches_direct_octree8();
   test_interval_backward_matches_direct_wide4();

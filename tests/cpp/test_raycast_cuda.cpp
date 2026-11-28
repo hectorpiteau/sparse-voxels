@@ -598,6 +598,53 @@ void test_coarse_raycast_keeps_short_macro_cell_crossing() {
 #endif
 }
 
+void test_coarse_raycast_keeps_tied_winner_in_next_cell() {
+#if SVO_ENABLE_CUDA
+  svo::BuildOptions options;
+  options.max_depth = 8;
+  options.root_bounds[1].x = 64.0e-6f;
+  const auto tree = svo::Octree::from_voxels_cpu({{127, 3, 5}, {129, 3, 5}}, {17u, 4u}, options);
+  // The second leaf starts inside the next macro cell, within raycast's tie tolerance.
+  const std::vector<glm::vec3> origins{{31.875e-6f, 3.5f / 256.0f, 5.5f / 256.0f}};
+  const std::vector<glm::vec3> directions{{1.0f, 0.0f, 0.0f}};
+  svo::RaycastOptions ray_options;
+  ray_options.return_payload_indices = true;
+  const auto direct = raycast_cuda_reference(tree, origins, directions, ray_options);
+  require(direct.hit_mask[0] == 1u && direct.leaf_ids[0] == 4, "direct raycast should pick the lower tied payload");
+  require(direct.t[0] > 0.0f && direct.t[0] < 1.0e-6f, "tied winning leaf should start ahead of the origin");
+
+  const auto coarse = raycast_cuda_reference(tree, origins, directions, ray_options, true, 64);
+  require(coarse.hit_mask == direct.hit_mask, "coarse tied hit mask");
+  require(coarse.leaf_ids == direct.leaf_ids, "coarse raycast should pick the tied payload in the next cell");
+  require(coarse.t == direct.t, "coarse tied hit time");
+  require_vec_matches(coarse.positions[0], direct.positions[0], "coarse tied hit position");
+  require(coarse.depths == direct.depths, "coarse tied hit depth");
+#endif
+}
+
+void test_coarse_raycast_keeps_inclusive_corner_contact() {
+#if SVO_ENABLE_CUDA
+  svo::BuildOptions options;
+  options.max_depth = 6;
+  options.root_bounds = {glm::vec3{10.21f, 5.733f, -1.17f}, glm::vec3{11.012f, 6.245f, -0.14f}};
+  const auto tree = svo::Octree::from_voxels_cpu({{38, 35, 58}}, {17u}, options);
+  const std::vector<glm::vec3> origins{{10.4455881f, 6.22291994f, -0.372522473f}};
+  const std::vector<glm::vec3> directions{{0.240599632f, -0.20991993f, 0.135959983f}};
+  svo::RaycastOptions ray_options;
+  ray_options.return_payload_indices = true;
+  const auto direct = raycast_cuda_reference(tree, origins, directions, ray_options);
+  require(direct.hit_mask[0] == 1u, "direct raycast should retain inclusive corner contact");
+  require_float_matches(direct.t[0], 0.34704417f, "direct corner contact time");
+
+  const auto coarse = raycast_cuda_reference(tree, origins, directions, ray_options, true, 64);
+  require(coarse.hit_mask == direct.hit_mask, "coarse raycast should retain inclusive corner contact");
+  require(coarse.leaf_ids == direct.leaf_ids, "coarse corner contact payload ID");
+  require_float_matches(coarse.t[0], direct.t[0], "coarse corner contact time");
+  require_vec_matches(coarse.positions[0], direct.positions[0], "coarse corner contact position");
+  require(coarse.depths[0] == direct.depths[0], "coarse corner contact depth");
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -609,5 +656,7 @@ int main() {
   test_wide_raycast_matches_cpu();
   test_coarse_accelerated_raycast_matches_default();
   test_coarse_raycast_keeps_short_macro_cell_crossing();
+  test_coarse_raycast_keeps_tied_winner_in_next_cell();
+  test_coarse_raycast_keeps_inclusive_corner_contact();
   return 0;
 }

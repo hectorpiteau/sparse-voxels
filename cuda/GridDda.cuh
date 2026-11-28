@@ -62,10 +62,13 @@ __device__ inline GridDdaAxisDevice make_grid_dda_axis_device(
   const float rounded = roundf(local);
   int cell = max(0, min(resolution - 1, static_cast<int>(floorf(local))));
   if (rounded > 0.0f && rounded < resolution && fabsf(local - rounded) <= 8.0f * kGridDdaParallelEpsilon) {
-    // Classify in ray time near a plane. A small spatial offset can span
-    // a substantial interval when the ray is nearly parallel to the plane.
-    const float boundary = min_bound + cell_size * rounded;
-    const bool high = step == 0 ? origin >= boundary : ((boundary - origin) / direction <= start_t) == (step > 0);
+    const float boundary = fmaf(cell_size, rounded, min_bound);
+    // A reconstructed Wide4 plane can round one float above the stationary
+    // ray. Keep upper-cell ownership there and use the exact plane for macro grids.
+    const float stationary_boundary = resolution == 4 ? nextafterf(boundary, -CUDART_INF_F) : boundary;
+    const bool high = step == 0
+        ? origin >= stationary_boundary
+        : ((boundary - origin) / direction <= start_t) == (step > 0);
     cell = static_cast<int>(rounded) - (high ? 0 : 1);
   }
   return {cell, step, next_grid_crossing_device(origin, direction, min_bound, cell_size, resolution, cell, step)};

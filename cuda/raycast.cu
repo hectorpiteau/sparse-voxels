@@ -1,5 +1,6 @@
 #include <svo/Raycast.hpp>
 
+#include <cfloat>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -682,77 +683,16 @@ __device__ HitCandidateDevice raycast_single_wide_device(
   return best;
 }
 
-__device__ HitCandidateDevice raycast_single_coarse_octree_device(
-    const NodeDescriptor* nodes,
-    std::size_t num_nodes,
-    const std::uint32_t* leaf_payload_indices,
-    std::size_t num_leaves,
-    int max_depth,
-    const CoarseOccupancyDeviceView& occupancy,
-    const AabbDevice& root_bounds,
-    const glm::vec3& origin,
-    const glm::vec3& direction,
-    bool return_payload_indices,
-    TraversalStats* stats) noexcept {
-  HitCandidateDevice best;
-  if (!coarse_occupancy_enabled_device(occupancy) || !finite_vec3_device(origin)) {
-    return best;
-  }
-  bool valid_direction = false;
-  const glm::vec3 normalized_direction = normalize_or_zero_device(direction, valid_direction);
-  if (!valid_direction) {
-    return best;
-  }
-
-  float root_t_near = 0.0f;
-  float root_t_far = 0.0f;
-  if (!intersect_aabb_device(root_bounds, origin, normalized_direction, root_t_near, root_t_far)) {
-    return best;
-  }
-
-  // The grid walk covers positive spans, while a first hit may touch the root at a point.
-  if (root_t_far == fmaxf(root_t_near, 0.0f)) {
-    return raycast_single_device(
-        nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, root_bounds, origin, direction,
-        return_payload_indices, 0.0f, CUDART_INF_F, stats);
-  }
-
-  GridDdaStateDevice dda = make_grid_dda_state_device(
-      {occupancy.min_bound, occupancy.max_bound},
-      origin, normalized_direction, root_t_near, root_t_far, occupancy.resolution, false);
-  glm::ivec3 cell;
-  float cell_near;
-  float cell_far;
-  while (next_grid_dda_cell_device(dda, cell, cell_near, cell_far)) {
-    add_stat_device(stats != nullptr ? &stats->macro_cells_tested : nullptr);
-    if (!macro_occupied_device(occupancy, cell.x, cell.y, cell.z)) {
-      add_stat_device(stats != nullptr ? &stats->macro_cells_skipped : nullptr);
-      continue;
-    }
-    add_stat_device(stats != nullptr ? &stats->macro_cells_occupied : nullptr);
-    add_stat_device(stats != nullptr ? &stats->macro_tree_entries : nullptr);
-    best = raycast_single_device(
-        nodes,
-        num_nodes,
-        leaf_payload_indices,
-        num_leaves,
-        max_depth,
-        root_bounds,
-        origin,
-        direction,
-        return_payload_indices,
-        cell_near,
-        cell_far,
-        stats);
-    if (best.hit) {
-      return best;
-    }
-  }
-  return best;
+__device__ bool near_internal_macro_plane_device(
+    float position, float grid_min, float cell_size, int resolution, float padding) noexcept {
+  const float plane = roundf((position - grid_min) / cell_size);
+  return plane > 0.0f && plane < resolution && fabsf(position - fmaf(plane, cell_size, grid_min)) <= padding;
 }
 
-__device__ HitCandidateDevice raycast_single_coarse_wide_device(
-    const WideNodeDescriptor* nodes,
+// Return false when the direct traversal must resolve an ambiguous span.
+template <auto Raycast, typename Node>
+__device__ bool try_raycast_single_coarse_device(
+    const Node* nodes,
     std::size_t num_nodes,
     const std::uint32_t* leaf_payload_indices,
     std::size_t num_leaves,
@@ -762,37 +702,70 @@ __device__ HitCandidateDevice raycast_single_coarse_wide_device(
     const glm::vec3& origin,
     const glm::vec3& direction,
     bool return_payload_indices,
-    TraversalStats* stats) noexcept {
-  HitCandidateDevice best;
-  if (!coarse_occupancy_enabled_device(occupancy) || !finite_vec3_device(origin)) {
-    return best;
+    TraversalStats* stats,
+    HitCandidateDevice& hit) noexcept {
+  if (num_nodes == 0 || !finite_vec3_device(origin)) {
+    return true;
   }
   bool valid_direction = false;
   const glm::vec3 normalized_direction = normalize_or_zero_device(direction, valid_direction);
   if (!valid_direction) {
-    return best;
+    return true;
   }
 
   float root_t_near = 0.0f;
   float root_t_far = 0.0f;
   if (!intersect_aabb_device(root_bounds, origin, normalized_direction, root_t_near, root_t_far)) {
-    return best;
-  }
-
-  // The grid walk covers positive spans, while a first hit may touch the root at a point.
-  if (root_t_far == fmaxf(root_t_near, 0.0f)) {
-    return raycast_single_wide_device(
-        nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, root_bounds, origin, direction,
-        return_payload_indices, 0.0f, CUDART_INF_F, stats);
+    return true;
   }
 
   GridDdaStateDevice dda = make_grid_dda_state_device(
       {occupancy.min_bound, occupancy.max_bound},
       origin, normalized_direction, root_t_near, root_t_far, occupancy.resolution, false);
-  glm::ivec3 cell;
-  float cell_near;
-  float cell_far;
-  while (next_grid_dda_cell_device(dda, cell, cell_near, cell_far)) {
+  if (dda.current_t == dda.end_t) {
+    return false;
+  }
+  // Recursive tree bounds and flat grid planes can round differently.
+  constexpr float plane_roundoff = 4.0f * FLT_EPSILON;
+  glm::vec3 time_padding(0.0f);
+  for (int axis = 0; axis < 3; ++axis) {
+    const float grid_min = occupancy.min_bound[axis];
+    const float grid_max = occupancy.max_bound[axis];
+    const float direction_axis = normalized_direction[axis];
+    const float distance_padding = plane_roundoff * fmaxf(fabsf(grid_min), fabsf(grid_max));
+    const bool stationary = fabsf(direction_axis) <= kEpsilon;
+    const float start = stationary ? origin[axis] : fmaf(direction_axis, dda.current_t, origin[axis]);
+    const float start_padding = stationary ? distance_padding
+        : fmaxf(distance_padding, plane_roundoff * fabsf(origin[axis]));
+    // Raycast includes contact in cells incident to the start or along a stationary axis.
+    if (near_internal_macro_plane_device(start, grid_min, dda.cell_size[axis], dda.resolution, start_padding)) {
+      return false;
+    }
+    if (!stationary) {
+      time_padding[axis] = distance_padding / fabsf(direction_axis);
+    }
+  }
+  float entry_padding = 0.0f;
+  while (dda.current_t < dda.end_t) {
+    const float crossing = fminf(dda.x.next_t, fminf(dda.y.next_t, dda.z.next_t));
+    const float axis_padding =
+        crossing == dda.x.next_t ? time_padding.x : (crossing == dda.y.next_t ? time_padding.y : time_padding.z);
+
+    glm::ivec3 cell;
+    float cell_near;
+    float cell_far;
+    next_grid_dda_cell_device(dda, cell, cell_near, cell_far);
+    const float crossing_padding = axis_padding + plane_roundoff * fabsf(cell_far);
+    const bool has_exit_crossing = crossing < dda.end_t;
+    const float exit_padding = has_exit_crossing ? crossing_padding : 0.0f;
+    // Two nearly coincident planes leave a narrow or zero span in the walk.
+    // Other incident cells can contain inclusive edge or corner hits.
+    if (cell_far - cell_near <= entry_padding + exit_padding ||
+        (!has_exit_crossing && crossing - cell_far <= crossing_padding)) {
+      return false;
+    }
+    const float clip_near = fmaxf(0.0f, cell_near - entry_padding);
+    entry_padding = exit_padding;
     add_stat_device(stats != nullptr ? &stats->macro_cells_tested : nullptr);
     if (!macro_occupied_device(occupancy, cell.x, cell.y, cell.z)) {
       add_stat_device(stats != nullptr ? &stats->macro_cells_skipped : nullptr);
@@ -800,24 +773,21 @@ __device__ HitCandidateDevice raycast_single_coarse_wide_device(
     }
     add_stat_device(stats != nullptr ? &stats->macro_cells_occupied : nullptr);
     add_stat_device(stats != nullptr ? &stats->macro_tree_entries : nullptr);
-    best = raycast_single_wide_device(
-        nodes,
-        num_nodes,
-        leaf_payload_indices,
-        num_leaves,
-        max_depth,
-        root_bounds,
-        origin,
-        direction,
-        return_payload_indices,
-        cell_near,
-        cell_far,
-        stats);
+    const HitCandidateDevice best = Raycast(
+        nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, root_bounds, origin, direction,
+        return_payload_indices, clip_near, fminf(root_t_far, cell_far + exit_padding), stats);
     if (best.hit) {
-      return best;
+      // Reuse the direct traversal's ordering when clipping could have moved
+      // the hit time or hidden a tied winner in the following cell.
+      if ((clip_near > 0.0f && best.t == clip_near) ||
+          (has_exit_crossing && best.t + kEpsilon >= cell_far - exit_padding)) {
+        return false;
+      }
+      hit = best;
+      return true;
     }
   }
-  return best;
+  return true;
 }
 
 __global__ void raycast_kernel(
@@ -848,32 +818,35 @@ __global__ void raycast_kernel(
   const AabbDevice root_bounds{min_bound, max_bound};
   const glm::vec3 origin = origins[index];
   const glm::vec3 direction = directions[index];
-  const HitCandidateDevice hit = coarse_occupancy_enabled_device(coarse_occupancy)
-      ? raycast_single_coarse_octree_device(
-            nodes,
-            num_nodes,
-            leaf_payload_indices,
-            num_leaves,
-            max_depth,
-            coarse_occupancy,
-            root_bounds,
-            origin,
-            direction,
-            return_payload_indices,
-            stats)
-      : raycast_single_device(
-            nodes,
-            num_nodes,
-            leaf_payload_indices,
-            num_leaves,
-            max_depth,
-            root_bounds,
-            origin,
-            direction,
-            return_payload_indices,
-            0.0f,
-            CUDART_INF_F,
-            stats);
+  HitCandidateDevice hit;
+  if (!coarse_occupancy_enabled_device(coarse_occupancy) ||
+      !try_raycast_single_coarse_device<raycast_single_device>(
+          nodes,
+          num_nodes,
+          leaf_payload_indices,
+          num_leaves,
+          max_depth,
+          coarse_occupancy,
+          root_bounds,
+          origin,
+          direction,
+          return_payload_indices,
+          stats,
+          hit)) {
+    hit = raycast_single_device(
+        nodes,
+        num_nodes,
+        leaf_payload_indices,
+        num_leaves,
+        max_depth,
+        root_bounds,
+        origin,
+        direction,
+        return_payload_indices,
+        0.0f,
+        CUDART_INF_F,
+        stats);
+  }
 
   if (hit.hit) {
     write_hit_device(hit, hit_mask, leaf_ids, t, positions, depths, index);
@@ -910,32 +883,35 @@ __global__ void raycast_wide_kernel(
   const AabbDevice root_bounds{min_bound, max_bound};
   const glm::vec3 origin = origins[index];
   const glm::vec3 direction = directions[index];
-  const HitCandidateDevice hit = coarse_occupancy_enabled_device(coarse_occupancy)
-      ? raycast_single_coarse_wide_device(
-            nodes,
-            num_nodes,
-            leaf_payload_indices,
-            num_leaves,
-            max_depth,
-            coarse_occupancy,
-            root_bounds,
-            origin,
-            direction,
-            return_payload_indices,
-            stats)
-      : raycast_single_wide_device(
-            nodes,
-            num_nodes,
-            leaf_payload_indices,
-            num_leaves,
-            max_depth,
-            root_bounds,
-            origin,
-            direction,
-            return_payload_indices,
-            0.0f,
-            CUDART_INF_F,
-            stats);
+  HitCandidateDevice hit;
+  if (!coarse_occupancy_enabled_device(coarse_occupancy) ||
+      !try_raycast_single_coarse_device<raycast_single_wide_device>(
+          nodes,
+          num_nodes,
+          leaf_payload_indices,
+          num_leaves,
+          max_depth,
+          coarse_occupancy,
+          root_bounds,
+          origin,
+          direction,
+          return_payload_indices,
+          stats,
+          hit)) {
+    hit = raycast_single_wide_device(
+        nodes,
+        num_nodes,
+        leaf_payload_indices,
+        num_leaves,
+        max_depth,
+        root_bounds,
+        origin,
+        direction,
+        return_payload_indices,
+        0.0f,
+        CUDART_INF_F,
+        stats);
+  }
 
   if (hit.hit) {
     write_hit_device(hit, hit_mask, leaf_ids, t, positions, depths, index);

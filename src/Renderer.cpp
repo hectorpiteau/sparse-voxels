@@ -157,9 +157,12 @@ WideDdaAxis make_wide_dda_axis(
   const float rounded = std::round(local);
   int cell = std::clamp(static_cast<int>(std::floor(local)), 0, 3);
   if (rounded > 0.0f && rounded < 4.0f && std::fabs(local - rounded) <= 8.0f * kEpsilon) {
-    // A near-parallel ray can spend substantial time on either side of the plane.
+    // A reconstructed Wide4 plane can round one float above the stationary
+    // ray. Keep upper-cell ownership there. Moving rays use crossing time.
     const float boundary = min_bound + cell_size * rounded;
-    const bool high = step == 0 ? origin >= boundary : ((boundary - origin) / direction <= start_t) == (step > 0);
+    const bool high = step == 0
+        ? origin >= std::nextafter(std::fma(cell_size, rounded, min_bound), -std::numeric_limits<float>::infinity())
+        : ((boundary - origin) / direction <= start_t) == (step > 0);
     cell = static_cast<int>(rounded) - (high ? 0 : 1);
   }
   WideDdaAxis axis{origin, direction, min_bound, cell_size, cell, step, 0.0f};
