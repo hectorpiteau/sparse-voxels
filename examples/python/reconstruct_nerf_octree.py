@@ -75,6 +75,39 @@ class CudaNerfDataset:
     pixels_per_image: int
 
 
+class RayTileGrouping:
+    """Stable grouping by camera and Morton-ordered image tiles."""
+
+    def __init__(self, torch: Any, width: int, height: int, tile_size: int, device: str) -> None:
+        if tile_size <= 0:
+            raise ValueError("tile_size must be positive")
+        if width <= 0 or height <= 0:
+            raise ValueError("image dimensions must be positive")
+
+        tile_x = np.arange(width, dtype=np.int64) // tile_size
+        tile_y = np.arange(height, dtype=np.int64) // tile_size
+        bits = ((max(width, height) - 1) // tile_size).bit_length()
+        morton_x = np.zeros_like(tile_x)
+        morton_y = np.zeros_like(tile_y)
+        for bit in range(bits):
+            morton_x |= ((tile_x >> bit) & 1) << (2 * bit)
+            morton_y |= ((tile_y >> bit) & 1) << (2 * bit + 1)
+        pixel_keys = (morton_y[:, None] | morton_x[None, :]).reshape(-1)
+        self._pixel_keys = torch.as_tensor(pixel_keys, device=device)
+        self._camera_stride = 1 << (2 * bits)
+
+    def permutation(self, image_indices: Any, pixel_indices: Any) -> Any:
+        """Return indices into the original batch in grouped order."""
+        keys = image_indices * self._camera_stride + self._pixel_keys.index_select(0, pixel_indices)
+        return keys.argsort(stable=True)
+
+
+def invert_ray_permutation(torch: Any, order: Any) -> Any:
+    """Return indices that restore the original order via index_select."""
+    positions = torch.arange(order.numel(), device=order.device, dtype=order.dtype)
+    return torch.empty_like(order).scatter_(0, order, positions)
+
+
 def _png_chunk(tag: bytes, payload: bytes) -> bytes:
     checksum = zlib.crc32(tag + payload) & 0xFFFFFFFF
     return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", checksum)
@@ -610,13 +643,13 @@ def _sample_from_flat_pool(torch: Any, pool: Any, count: int, device: str) -> An
     return pool[choices]
 
 
-def sample_training_rays(
+def sample_training_indices(
     torch: Any,
     dataset: CudaNerfDataset,
     rays_per_step: int,
     device: str,
     foreground_fraction: float,
-) -> tuple[Any, Any, Any]:
+) -> tuple[Any, Any]:
     use_balanced = foreground_fraction > 0.0 and dataset.foreground_indices.numel() > 0 and dataset.background_indices.numel() > 0
     if use_balanced:
         foreground_count = min(rays_per_step, int(round(rays_per_step * foreground_fraction)))
@@ -635,10 +668,31 @@ def sample_training_rays(
         image_indices = torch.randint(dataset.image_count, (rays_per_step,), device=device)
         pixel_indices = torch.randint(dataset.pixels_per_image, (rays_per_step,), device=device)
 
+    return image_indices, pixel_indices
+
+
+def gather_training_rays(dataset: CudaNerfDataset, image_indices: Any, pixel_indices: Any) -> tuple[Any, Any, Any]:
     origins = dataset.origins[image_indices, pixel_indices]
     directions = dataset.directions[image_indices, pixel_indices]
     target = dataset.images[image_indices, pixel_indices]
     return origins.contiguous(), directions.contiguous(), target.contiguous()
+
+
+def sample_training_rays(
+    torch: Any,
+    dataset: CudaNerfDataset,
+    rays_per_step: int,
+    device: str,
+    foreground_fraction: float,
+    *,
+    grouping: RayTileGrouping | None = None,
+) -> tuple[Any, Any, Any]:
+    image_indices, pixel_indices = sample_training_indices(torch, dataset, rays_per_step, device, foreground_fraction)
+    if grouping is not None:
+        order = grouping.permutation(image_indices, pixel_indices)
+        image_indices = image_indices.index_select(0, order)
+        pixel_indices = pixel_indices.index_select(0, order)
+    return gather_training_rays(dataset, image_indices, pixel_indices)
 
 
 def render_debug_image(
@@ -819,6 +873,11 @@ def train(args: argparse.Namespace) -> None:
         return
 
     dataset = dataset_to_cuda(torch, dataset_cpu, device)
+    grouping = (
+        RayTileGrouping(torch, dataset.width, dataset.height, args.ray_group_tile_size, device)
+        if args.ray_group_tile_size > 0
+        else None
+    )
     print("dataset on cuda")
 
     tree = svo.Octree.full_grid(max_depth=args.max_depth, leaf_depth=args.leaf_depth, root_bounds=root_bounds)
@@ -855,6 +914,7 @@ def train(args: argparse.Namespace) -> None:
             args.rays_per_step,
             device,
             args.foreground_ray_fraction,
+            grouping=grouping,
         )
         sigma, color = render_payloads(torch, raw_sigma, raw_color)
 
@@ -1028,6 +1088,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--steps", type=int, default=2000)
     parser.add_argument("--rays-per-step", type=int, default=8192)
     parser.add_argument(
+        "--ray-group-tile-size",
+        type=int,
+        default=0,
+        help="Experimentally group sampled rays by camera and square image tiles of this size. 0 disables grouping.",
+    )
+    parser.add_argument(
         "--foreground-ray-fraction",
         type=float,
         default=0.0,
@@ -1164,6 +1230,8 @@ def main() -> None:
         raise ValueError("steps must be positive")
     if args.rays_per_step <= 0:
         raise ValueError("rays-per-step must be positive")
+    if args.ray_group_tile_size < 0:
+        raise ValueError("ray-group-tile-size must be non-negative")
     if not 0.0 <= args.foreground_ray_fraction <= 1.0:
         raise ValueError("foreground-ray-fraction must be in [0, 1]")
     if not 0.0 <= args.foreground_alpha_threshold < 1.0:

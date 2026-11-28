@@ -1,0 +1,289 @@
+{
+  "extension": "build-training-ray-grouping/_svo.cpython-310-x86_64-linux-gnu.so",
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "torch": "2.11.0+cu128",
+  "torch_cuda": "12.8",
+  "tile_size": 32,
+  "width": 800,
+  "height": 800,
+  "camera_indices": [
+    0,
+    12,
+    25,
+    37,
+    50,
+    62,
+    75,
+    87
+  ],
+  "scene_sha256": "84f9234883040f75ef0dd8ea74174c60a7b0b74d2abed82696fde90a7c54864d",
+  "transforms_sha256": "82d46cfbd405d7da8562b6fa75b6fb0631a3f941adf66f0c023acb8bf9ea273a",
+  "images_sha256": {
+    "r_0.png": "90d5de8283795410d8ae8a432c9bd1c8b19605bdecab1c34dda6d593d93921e7",
+    "r_12.png": "59a0667b6c62cffba7aaa1f298b1652be2e75b94446f83ae9ca4526e9deb7e52",
+    "r_25.png": "e6a10f666ef8f7569e55e8d625d0eb3fe24cb5616d2f7c0bae7003ac99148234",
+    "r_37.png": "9286e0779d7d52b5131a2357de4c296f289f93ffe3144bc17c0b43da3d703c36",
+    "r_50.png": "8aecd30dc0ec087135a4f4478a2b940289bb5bdb523d4a1d35ce34b9040c6101",
+    "r_62.png": "5b41ca074b2d0f3d3d032753e0fbd2d0b208adbf2741410e37088af810ca58e5",
+    "r_75.png": "c029e3af0bdfd4bcfb006cd090db8b44a307505d746d9323944131544e559676",
+    "r_87.png": "ae0689f7d105be8fbb66d17533e5f8fcf8436afee02e031324c7c9977e9ed83a"
+  },
+  "num_leaves": 1280638,
+  "num_nodes": 183008,
+  "max_depth": 8,
+  "root_bounds": [
+    [
+      -1.5,
+      -1.5,
+      -1.5
+    ],
+    [
+      1.5,
+      1.5,
+      1.5
+    ]
+  ],
+  "seeds": [
+    20261128,
+    20261129,
+    20261130
+  ],
+  "trials": 12,
+  "variants": [
+    "random",
+    "camera",
+    "tile",
+    "tile_restore",
+    "tile_spread"
+  ],
+  "correctness": [
+    {
+      "strategy": "intervals",
+      "size": 8192,
+      "seed": 20261128,
+      "inputs_sha256": "5a2a73cf04222f432835345cc38432e8892056e73de74dad185f1a2cd7c52b13",
+      "cameras": [
+        1032,
+        995,
+        1029,
+        1019,
+        1040,
+        1039,
+        1045,
+        993
+      ],
+      "misses": 1088,
+      "sigma_grad_max_abs": 3.637978807091713e-11,
+      "color_grad_max_abs": 1.8189894035458565e-11
+    },
+    {
+      "strategy": "intervals",
+      "size": 8192,
+      "seed": 20261129,
+      "inputs_sha256": "442af38c6761f01540e0915d957dd4ae054c38f5750120421775459d6968227d",
+      "cameras": [
+        1019,
+        997,
+        1051,
+        1009,
+        1018,
+        1015,
+        1020,
+        1063
+      ],
+      "misses": 1127,
+      "sigma_grad_max_abs": 7.275957614183426e-11,
+      "color_grad_max_abs": 9.094947017729282e-12
+    },
+    {
+      "strategy": "intervals",
+      "size": 8192,
+      "seed": 20261130,
+      "inputs_sha256": "705aefaf832cdd54e8618e374ee5b9a2ea880122d456cdec6ba0d040d5b669c7",
+      "cameras": [
+        982,
+        1031,
+        1039,
+        1037,
+        1039,
+        1026,
+        1034,
+        1004
+      ],
+      "misses": 1118,
+      "sigma_grad_max_abs": 5.820766091346741e-11,
+      "color_grad_max_abs": 1.4551915228366852e-11
+    },
+    {
+      "strategy": "intervals",
+      "size": 32768,
+      "seed": 20261128,
+      "inputs_sha256": "6485e725d6a50841bc7f10187c24d90996492d64cf295d898306388f871e4a82",
+      "cameras": [
+        4010,
+        4063,
+        4103,
+        4112,
+        4180,
+        4061,
+        4202,
+        4037
+      ],
+      "misses": 4393,
+      "sigma_grad_max_abs": 6.184563972055912e-11,
+      "color_grad_max_abs": 2.9103830456733704e-11
+    },
+    {
+      "strategy": "intervals",
+      "size": 32768,
+      "seed": 20261129,
+      "inputs_sha256": "4b723a0f0288b1a1747b0df64e1421946570aa365a77b3cffd8b53f24d996f9c",
+      "cameras": [
+        4111,
+        4149,
+        4168,
+        4089,
+        4048,
+        4020,
+        4166,
+        4017
+      ],
+      "misses": 4368,
+      "sigma_grad_max_abs": 5.820766091346741e-11,
+      "color_grad_max_abs": 2.8194335754960775e-11
+    },
+    {
+      "strategy": "intervals",
+      "size": 32768,
+      "seed": 20261130,
+      "inputs_sha256": "82f832eb21b98ca27a0fb12cd71dd189e9139706b6a15c744a2be21db6a322ee",
+      "cameras": [
+        4054,
+        4091,
+        4123,
+        4137,
+        4073,
+        4132,
+        4072,
+        4086
+      ],
+      "misses": 4387,
+      "sigma_grad_max_abs": 1.1641532182693481e-10,
+      "color_grad_max_abs": 3.092281986027956e-11
+    },
+    {
+      "strategy": "direct",
+      "size": 8192,
+      "seed": 20261128,
+      "inputs_sha256": "5a2a73cf04222f432835345cc38432e8892056e73de74dad185f1a2cd7c52b13",
+      "cameras": [
+        1032,
+        995,
+        1029,
+        1019,
+        1040,
+        1039,
+        1045,
+        993
+      ],
+      "misses": 1088,
+      "sigma_grad_max_abs": 8.731149137020111e-11,
+      "color_grad_max_abs": 2.1827872842550278e-11
+    },
+    {
+      "strategy": "direct",
+      "size": 8192,
+      "seed": 20261129,
+      "inputs_sha256": "442af38c6761f01540e0915d957dd4ae054c38f5750120421775459d6968227d",
+      "cameras": [
+        1019,
+        997,
+        1051,
+        1009,
+        1018,
+        1015,
+        1020,
+        1063
+      ],
+      "misses": 1127,
+      "sigma_grad_max_abs": 3.637978807091713e-11,
+      "color_grad_max_abs": 1.2732925824820995e-11
+    },
+    {
+      "strategy": "direct",
+      "size": 8192,
+      "seed": 20261130,
+      "inputs_sha256": "705aefaf832cdd54e8618e374ee5b9a2ea880122d456cdec6ba0d040d5b669c7",
+      "cameras": [
+        982,
+        1031,
+        1039,
+        1037,
+        1039,
+        1026,
+        1034,
+        1004
+      ],
+      "misses": 1118,
+      "sigma_grad_max_abs": 2.9103830456733704e-11,
+      "color_grad_max_abs": 2.9103830456733704e-11
+    },
+    {
+      "strategy": "direct",
+      "size": 32768,
+      "seed": 20261128,
+      "inputs_sha256": "6485e725d6a50841bc7f10187c24d90996492d64cf295d898306388f871e4a82",
+      "cameras": [
+        4010,
+        4063,
+        4103,
+        4112,
+        4180,
+        4061,
+        4202,
+        4037
+      ],
+      "misses": 4393,
+      "sigma_grad_max_abs": 5.820766091346741e-11,
+      "color_grad_max_abs": 1.8189894035458565e-11
+    },
+    {
+      "strategy": "direct",
+      "size": 32768,
+      "seed": 20261129,
+      "inputs_sha256": "4b723a0f0288b1a1747b0df64e1421946570aa365a77b3cffd8b53f24d996f9c",
+      "cameras": [
+        4111,
+        4149,
+        4168,
+        4089,
+        4048,
+        4020,
+        4166,
+        4017
+      ],
+      "misses": 4368,
+      "sigma_grad_max_abs": 7.275957614183426e-11,
+      "color_grad_max_abs": 2.773958840407431e-11
+    },
+    {
+      "strategy": "direct",
+      "size": 32768,
+      "seed": 20261130,
+      "inputs_sha256": "82f832eb21b98ca27a0fb12cd71dd189e9139706b6a15c744a2be21db6a322ee",
+      "cameras": [
+        4054,
+        4091,
+        4123,
+        4137,
+        4073,
+        4132,
+        4072,
+        4086
+      ],
+      "misses": 4387,
+      "sigma_grad_max_abs": 5.820766091346741e-11,
+      "color_grad_max_abs": 2.1827872842550278e-11
+    }
+  ]
+}
