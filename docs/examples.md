@@ -65,6 +65,22 @@ Optimizes density/color payloads from calibrated Blender/NeRF images, refines
 the Octree8 topology between optimization phases, writes debug PNGs, and can
 save the final scene as a `.svo` file for the viewer or benchmarks.
 
+## Experimental Sparse Surface Export
+
+```bash
+cmake -S . -B build-sparse-extraction -DCMAKE_BUILD_TYPE=Release -DSVO_BUILD_SPARSE_SURFACE=ON
+cmake --build build-sparse-extraction --target svo_sparse_surface -j 2
+./build-sparse-extraction/svo_sparse_surface sphere 64 0.017 sparse sphere.obj
+./build-sparse-extraction/svo_sparse_surface density outputs/nerf_octree/model.svo sigma 12 0 sparse model.obj
+```
+
+The CPU exporter writes indexed OBJ triangles from a bounded analytic sphere
+or shell, or from a named float32 array of stored density values. In the
+density command, `12` is the isovalue and `0` is the background. Choose an
+isovalue for the array and a background strictly below it. Use `-` for metrics
+without OBJ output, or `dense` for the bounded reference at up to 256 cells
+per axis.
+
 ## Planned Examples
 
 - Optimize density/color payloads with a PyTorch loss.

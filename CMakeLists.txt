@@ -218,3 +218,20 @@ if(BUILD_TESTING AND SVO_BUILD_TESTS)
     add_test(NAME svo_voxel_regularization_cuda_test COMMAND svo_voxel_regularization_cuda_test)
   endif()
 endif()
+
+option(SVO_BUILD_SPARSE_SURFACE "Build the experimental CPU surface exporter" OFF)
+
+if(SVO_BUILD_SPARSE_SURFACE)
+  add_library(svo_sparse_surface_experiment STATIC examples/cpp/sparse_surface/extract.cpp)
+  target_link_libraries(svo_sparse_surface_experiment PUBLIC svo_core)
+  target_include_directories(svo_sparse_surface_experiment PUBLIC examples/cpp/sparse_surface)
+
+  add_executable(svo_sparse_surface examples/cpp/sparse_surface/main.cpp)
+  target_link_libraries(svo_sparse_surface PRIVATE svo_sparse_surface_experiment)
+
+  if(BUILD_TESTING AND SVO_BUILD_TESTS)
+    add_executable(svo_sparse_surface_test tests/cpp/test_sparse_surface.cpp)
+    target_link_libraries(svo_sparse_surface_test PRIVATE svo_sparse_surface_experiment)
+    add_test(NAME svo_sparse_surface_test COMMAND svo_sparse_surface_test)
+  endif()
+endif()
