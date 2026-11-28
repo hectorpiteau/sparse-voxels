@@ -1,0 +1,71 @@
+diff --git a/include/svo/Morton.hpp b/include/svo/Morton.hpp
+index 894d3ae..169594b 100644
+--- a/include/svo/Morton.hpp
++++ b/include/svo/Morton.hpp
+@@ -10,6 +10,29 @@ namespace svo {
+
+ inline constexpr int kMortonBitsPerAxis = 21;
+
++namespace detail {
++
++// Spread the 21 axis bits into positions 0, 3, ..., 60.
++constexpr std::uint64_t morton_spread_axis(std::uint64_t bits) noexcept {
++  bits = (bits | (bits << 32)) & 0x001f00000000ffffULL;
++  bits = (bits | (bits << 16)) & 0x001f0000ff0000ffULL;
++  bits = (bits | (bits << 8)) & 0x100f00f00f00f00fULL;
++  bits = (bits | (bits << 4)) & 0x10c30c30c30c30c3ULL;
++  return (bits | (bits << 2)) & 0x1249249249249249ULL;
++}
++
++// Keep one axis and undo the spread in reverse order.
++constexpr int morton_compact_axis(std::uint64_t bits) noexcept {
++  bits &= 0x1249249249249249ULL;
++  bits = (bits | (bits >> 2)) & 0x10c30c30c30c30c3ULL;
++  bits = (bits | (bits >> 4)) & 0x100f00f00f00f00fULL;
++  bits = (bits | (bits >> 8)) & 0x001f0000ff0000ffULL;
++  bits = (bits | (bits >> 16)) & 0x001f00000000ffffULL;
++  return static_cast<int>((bits | (bits >> 32)) & 0x001fffffULL);
++}
++
++}  // namespace detail
++
+ /// Interleave coordinate bits in Octree8 child-slot order (x, y, z from low to high).
+ /// Each coordinate must be in [0, 2^21).
+ constexpr std::uint64_t morton_encode_3d(const glm::ivec3& coordinate) {
+@@ -19,14 +42,9 @@ constexpr std::uint64_t morton_encode_3d(const glm::ivec3& coordinate) {
+     throw ValidationError("Morton coordinates must be in [0, 2^21)");
+   }
+
+-  std::uint64_t code = 0;
+-  for (int bit = 0; (axis_bits >> bit) != 0; ++bit) {
+-    const auto x = static_cast<std::uint64_t>((coordinate.x >> bit) & 1);
+-    const auto y = static_cast<std::uint64_t>((coordinate.y >> bit) & 1);
+-    const auto z = static_cast<std::uint64_t>((coordinate.z >> bit) & 1);
+-    code |= (x | (y << 1) | (z << 2)) << (3 * bit);
+-  }
+-  return code;
++  return detail::morton_spread_axis(static_cast<std::uint64_t>(coordinate.x)) |
++         (detail::morton_spread_axis(static_cast<std::uint64_t>(coordinate.y)) << 1) |
++         (detail::morton_spread_axis(static_cast<std::uint64_t>(coordinate.z)) << 2);
+ }
+
+ /// Recover the coordinates from a 63-bit Morton code.
+@@ -36,13 +54,11 @@ inline GLM_CONSTEXPR glm::ivec3 morton_decode_3d(std::uint64_t code) {
+     throw ValidationError("3D Morton codes must be in [0, 2^63)");
+   }
+
+-  glm::ivec3 coordinate{0};
+-  for (int bit = 0; code != 0; ++bit, code >>= 3) {
+-    coordinate.x |= static_cast<int>(code & 1) << bit;
+-    coordinate.y |= static_cast<int>((code >> 1) & 1) << bit;
+-    coordinate.z |= static_cast<int>((code >> 2) & 1) << bit;
+-  }
+-  return coordinate;
++  return {
++      detail::morton_compact_axis(code),
++      detail::morton_compact_axis(code >> 1),
++      detail::morton_compact_axis(code >> 2),
++  };
+ }
+
+ }  // namespace svo

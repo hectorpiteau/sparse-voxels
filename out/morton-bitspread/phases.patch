@@ -1,0 +1,64 @@
+--- a/src/Builder.cpp
++++ b/src/Builder.cpp
+@@ -2,7 +2,9 @@
+
+ #include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <cstdint>
++#include <cstdio>
+ #include <limits>
+ #include <optional>
+ #include <span>
+@@ -16,6 +18,8 @@
+
+ namespace svo {
+ namespace {
++
++using PhaseClock = std::chrono::steady_clock;
+
+ constexpr std::uint32_t kDescriptorFieldLimit =
+     static_cast<std::uint32_t>((1u << NodeDescriptor::kChildBaseBits) - 1u);
+@@ -542,7 +546,9 @@
+     return octree;
+   }
+
++  const auto normalize_start = PhaseClock::now();
+   const auto voxels = normalize_voxels<MortonVoxel>(coordinates, payload_indices);
++  const auto normalize_end = PhaseClock::now();
+   if (options.max_depth == 0) {
+     const std::uint32_t root_payload_index = voxels.front().payload_index;
+     std::vector<NodeDescriptor> nodes{
+@@ -566,6 +572,7 @@
+
+   std::vector<LeafSpec> leaf_specs;
+   leaf_specs.reserve(voxels.size());
++  const auto emit_start = PhaseClock::now();
+   emit_morton_node_at(
+       0,
+       voxels,
+@@ -575,6 +582,7 @@
+       nodes,
+       leaf_payload_indices,
+       leaf_specs);
++  const auto emit_end = PhaseClock::now();
+
+   Octree octree{
+       options.max_depth,
+@@ -584,5 +592,16 @@
+       std::move(leaf_payload_indices),
+       std::move(leaf_specs)};
++  const auto validate_start = PhaseClock::now();
+   octree.validate();
++  const auto validate_end = PhaseClock::now();
++  const auto elapsed_ns = [](auto start, auto end) {
++    return static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
++  };
++  std::fprintf(
++      stderr,
++      "%lld,%lld,%lld\n",
++      elapsed_ns(normalize_start, normalize_end),
++      elapsed_ns(emit_start, emit_end),
++      elapsed_ns(validate_start, validate_end));
+   return octree;
+ }

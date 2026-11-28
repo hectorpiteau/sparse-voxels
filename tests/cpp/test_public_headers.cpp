@@ -15,6 +15,9 @@
 #include <svo/VoxelRegularization.hpp>
 
 #include <cstdint>
+#include <iostream>
+#include <limits>
+#include <random>
 #include <vector>
 
 #if defined(_MSVC_LANG)
@@ -22,6 +25,75 @@ static_assert(_MSVC_LANG >= 202002L, "svo public headers must be compiled as C++
 #else
 static_assert(__cplusplus >= 202002L, "svo public headers must be compiled as C++20 or newer");
 #endif
+
+namespace {
+
+constexpr int kReferenceBitsPerAxis = 21;
+
+std::uint64_t reference_morton_encode(const glm::ivec3& coordinate) {
+  std::uint64_t code = 0;
+  for (int axis = 0; axis < 3; ++axis) {
+    for (int bit = 0; bit < kReferenceBitsPerAxis; ++bit) {
+      if ((coordinate[axis] & (1 << bit)) != 0) {
+        code |= std::uint64_t{1} << (3 * bit + axis);
+      }
+    }
+  }
+  return code;
+}
+
+glm::ivec3 reference_morton_decode(std::uint64_t code) {
+  glm::ivec3 coordinate{0};
+  for (int code_bit = 0; code_bit < 3 * kReferenceBitsPerAxis; ++code_bit) {
+    if ((code & (std::uint64_t{1} << code_bit)) != 0) {
+      coordinate[code_bit % 3] |= 1 << (code_bit / 3);
+    }
+  }
+  return coordinate;
+}
+
+bool morton_matches_reference(const glm::ivec3& coordinate, std::uint64_t code) {
+  if (svo::morton_encode_3d(coordinate) == reference_morton_encode(coordinate) &&
+      svo::morton_decode_3d(code) == reference_morton_decode(code)) {
+    return true;
+  }
+  std::cerr << "Morton reference mismatch for coordinate (" << coordinate.x << ", " << coordinate.y << ", "
+            << coordinate.z << ") or code " << code << '\n';
+  return false;
+}
+
+bool morton_reference_properties_hold() {
+  constexpr int kAxisMask = (1 << kReferenceBitsPerAxis) - 1;
+  constexpr auto kCodeMask = (std::uint64_t{1} << (3 * kReferenceBitsPerAxis)) - 1;
+  if (!morton_matches_reference(glm::ivec3{0}, 0) ||
+      !morton_matches_reference(glm::ivec3{kAxisMask}, kCodeMask)) {
+    return false;
+  }
+
+  for (int axis = 0; axis < 3; ++axis) {
+    for (int bit = 0; bit < kReferenceBitsPerAxis; ++bit) {
+      glm::ivec3 coordinate{0};
+      coordinate[axis] = 1 << bit;
+      const auto code = std::uint64_t{1} << (3 * bit + axis);
+      if (!morton_matches_reference(coordinate, code) ||
+          !morton_matches_reference(glm::ivec3{kAxisMask} - coordinate, kCodeMask ^ code)) {
+        return false;
+      }
+    }
+  }
+
+  std::mt19937_64 random{0x874ca302u};
+  for (int sample = 0; sample < 10000; ++sample) {
+    const glm::ivec3 coordinate{
+        static_cast<int>(random() & kAxisMask),
+        static_cast<int>(random() & kAxisMask),
+        static_cast<int>(random() & kAxisMask)};
+    if (!morton_matches_reference(coordinate, random() & kCodeMask)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 GLM_CONSTEXPR bool morton_codes_match_expected_values() {
   for (int slot = 0; slot < 8; ++slot) {
@@ -45,23 +117,32 @@ GLM_CONSTEXPR bool morton_codes_match_expected_values() {
 static_assert(morton_codes_match_expected_values());
 #endif
 
+}  // namespace
+
 int main() {
-  if (!morton_codes_match_expected_values()) {
+  if (!morton_codes_match_expected_values() || !morton_reference_properties_hold()) {
     return 1;
   }
 
-  for (const glm::ivec3 invalid : {glm::ivec3{-1, 0, 0}, glm::ivec3{0, 1 << 21, 0}}) {
-    try {
-      (void)svo::morton_encode_3d(invalid);
-      return 1;
-    } catch (const svo::ValidationError&) {
+  for (int axis = 0; axis < 3; ++axis) {
+    for (int invalid : {-1, std::numeric_limits<int>::min(), 1 << kReferenceBitsPerAxis,
+                        std::numeric_limits<int>::max()}) {
+      glm::ivec3 coordinate{0};
+      coordinate[axis] = invalid;
+      try {
+        (void)svo::morton_encode_3d(coordinate);
+        return 1;
+      } catch (const svo::ValidationError&) {
+      }
     }
   }
 
-  try {
-    (void)svo::morton_decode_3d(std::uint64_t{1} << 63);
-    return 1;
-  } catch (const svo::ValidationError&) {
+  for (auto code : {std::uint64_t{1} << 63, std::numeric_limits<std::uint64_t>::max()}) {
+    try {
+      (void)svo::morton_decode_3d(code);
+      return 1;
+    } catch (const svo::ValidationError&) {
+    }
   }
 
   std::vector<glm::ivec3> coordinates{{0, 0, 0}};
