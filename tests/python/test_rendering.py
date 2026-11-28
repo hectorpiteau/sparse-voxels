@@ -694,3 +694,72 @@ def test_volume_renderer_torch_cuda_tiny_optimization_reduces_loss_when_availabl
     final_loss = loss_value().detach()
 
     assert final_loss < initial_loss * 0.7
+
+
+@pytest.mark.parametrize("branching", ["octree8", "wide4"])
+@pytest.mark.parametrize("capacity", [0, 3, 4, 5])
+def test_bounded_intervals_capacity_and_stream(branching, capacity):
+    torch = _torch_cuda()
+    tree = svo.Octree.from_voxels(
+        np.array([[0, 0, 0], [1, 0, 0]], dtype=np.int32), max_depth=2, branching=branching
+    ).to("cuda")
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        origins = torch.tensor([[-1.0, 0.125, 0.125], [2.0, 0.125, 0.125], [-1.0, 0.75, 0.75]], device="cuda")
+        directions = torch.tensor([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], device="cuda")
+        sigma = torch.tensor([1.2, 2.3], device="cuda", requires_grad=True)
+        color = torch.tensor([[0.4, 0.2, 0.3], [0.5, 0.7, 0.1]], device="cuda", requires_grad=True)
+        grad_rgb = torch.tensor([[0.2, 0.3, 0.4], [0.9, 0.8, 0.5], [0.1, 0.6, 0.7]], device="cuda")
+        grad_opacity = torch.tensor([0.3, -0.2, 0.1], device="cuda")
+        reference = []
+        for strategy in ("direct", "intervals"):
+            rgb, depth, opacity = svo.render_volume(tree, origins, directions, sigma, color, render_strategy=strategy)
+            gradients = torch.autograd.grad((rgb, opacity), (sigma, color), (grad_rgb, grad_opacity))
+            reference.append((rgb, depth, opacity, *gradients))
+
+        rgb, depth, opacity, workspace = tree._render_volume_intervals_torch(
+            origins, directions, sigma, color, bounded_capacity=capacity
+        )
+        assert workspace.used_bounded_emitter is (capacity >= 4)
+        assert workspace.interval_count == 4
+        gradients = tree._render_volume_backward_intervals_torch(
+            origins, directions, sigma, color, grad_rgb, grad_opacity, workspace
+        )
+        # Drop the owner while the non-default stream's last kernel can still be in flight.
+        del workspace
+
+    stream.synchronize()
+    for expected in reference:
+        for actual, expected_tensor in zip((rgb, depth, opacity, *gradients), expected):
+            torch.testing.assert_close(actual, expected_tensor, atol=2e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("segments, bounded", [(256, True), (257, False)])
+def test_bounded_intervals_per_ray_limit(segments, bounded):
+    torch = _torch_cuda()
+    coords = np.zeros((segments, 3), dtype=np.int32)
+    coords[:, 0] = np.arange(segments)
+    tree = svo.Octree.from_voxels(coords, max_depth=9).to("cuda")
+    origins = torch.tensor([[-1.0, 0.5 / 512, 0.5 / 512]], device="cuda")
+    directions = torch.tensor([[1.0, 0.0, 0.0]], device="cuda")
+    sigma = torch.linspace(0.5, 1.5, segments, device="cuda")
+    color = torch.full((segments, 3), 0.4, device="cuda")
+    grad_rgb = torch.tensor([[0.1, 0.2, 0.3]], device="cuda")
+    grad_opacity = torch.tensor([0.4], device="cuda")
+
+    results = []
+    for capacity in (None, 1024):
+        rgb, depth, opacity, workspace = tree._render_volume_intervals_torch(
+            origins, directions, sigma, color, bounded_capacity=capacity
+        )
+        assert workspace.used_bounded_emitter is (capacity is not None and bounded)
+        assert workspace.interval_count == segments
+        np.testing.assert_array_equal(workspace.counts_cpu(), [segments])
+        gradients = tree._render_volume_backward_intervals_torch(
+            origins, directions, sigma, color, grad_rgb, grad_opacity, workspace
+        )
+        results.append((rgb, depth, opacity, *gradients))
+
+    for actual, expected in zip(*results):
+        torch.testing.assert_close(actual, expected)

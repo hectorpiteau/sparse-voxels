@@ -3,6 +3,7 @@
 #include <svo/Octree.hpp>
 #include <svo/Renderer.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
@@ -277,6 +278,22 @@ svo::RenderBatch compare_intervals_to_direct(
   svo::DeviceBuffer<float> interval_depth(origins.size(), svo::Device::CUDA);
   svo::DeviceBuffer<float> interval_opacity(origins.size(), svo::Device::CUDA);
   svo::RenderIntervalBuffer intervals;
+  svo::RenderIntervalBuffer bounded;
+  const auto build_bounded = [&](const auto& nodes) {
+    svo::experimental::build_render_intervals_bounded_cuda(
+        nodes.data(),
+        nodes.size(),
+        device_payload_indices.data(),
+        device_payload_indices.size(),
+        octree.max_depth(),
+        octree.root_bounds(),
+        device_origins.data(),
+        device_directions.data(),
+        origins.size(),
+        options,
+        static_cast<std::uint32_t>(intervals.interval_count),
+        bounded);
+  };
 
   if (octree.branching() == svo::BranchingMode::Wide4) {
     auto device_nodes = svo::DeviceBuffer<svo::WideNodeDescriptor>::from_host(octree.wide_nodes(), svo::Device::CUDA);
@@ -309,6 +326,7 @@ svo::RenderBatch compare_intervals_to_direct(
         origins.size(),
         options,
         intervals);
+    build_bounded(device_nodes);
   } else {
     auto device_nodes = svo::DeviceBuffer<svo::NodeDescriptor>::from_host(octree.nodes(), svo::Device::CUDA);
     svo::render_volume_cuda(
@@ -340,31 +358,44 @@ svo::RenderBatch compare_intervals_to_direct(
         origins.size(),
         options,
         intervals);
+    build_bounded(device_nodes);
   }
 
-  svo::render_volume_from_intervals_cuda(
-      intervals,
-      device_sigma.data(),
-      device_color.data(),
-      interval_rgb.data(),
-      interval_depth.data(),
-      interval_opacity.data(),
-      origins.size(),
-      sigma.size(),
-      options);
+  require(bounded.interval_count == intervals.interval_count, "bounded interval total should match two-pass");
+  auto counts = intervals.counts.to_host();
+  counts.resize(origins.size());
+  require(bounded.used_bounded_emitter == std::all_of(counts.begin(), counts.end(), [](auto count) {
+    return count <= 256u;
+  }), "bounded emitter should fall back when per-ray staging overflows");
+  auto bounded_counts = bounded.counts.to_host();
+  bounded_counts.resize(origins.size());
+  require(bounded_counts == counts, "bounded interval counts should match two-pass");
 
   svo::RenderBatch direct{direct_rgb.to_host(), direct_depth.to_host(), direct_opacity.to_host()};
-  const std::vector<glm::vec3> interval_rgb_host = interval_rgb.to_host();
-  const std::vector<float> interval_depth_host = interval_depth.to_host();
-  const std::vector<float> interval_opacity_host = interval_opacity.to_host();
-  for (std::size_t index = 0; index < origins.size(); ++index) {
-    require_vec_close(interval_rgb_host[index], direct.rgb[index], 2.0e-5f, "interval rgb should match direct");
-    if (std::isinf(direct.depth[index])) {
-      require(interval_depth_host[index] == direct.depth[index], "interval depth should be inf");
-    } else {
-      require_close(interval_depth_host[index], direct.depth[index], 2.0e-5f, "interval depth should match direct");
+  for (auto* workspace : {&intervals, &bounded}) {
+    svo::render_volume_from_intervals_cuda(
+        *workspace,
+        device_sigma.data(),
+        device_color.data(),
+        interval_rgb.data(),
+        interval_depth.data(),
+        interval_opacity.data(),
+        origins.size(),
+        sigma.size(),
+        options);
+
+    const std::vector<glm::vec3> interval_rgb_host = interval_rgb.to_host();
+    const std::vector<float> interval_depth_host = interval_depth.to_host();
+    const std::vector<float> interval_opacity_host = interval_opacity.to_host();
+    for (std::size_t index = 0; index < origins.size(); ++index) {
+      require_vec_close(interval_rgb_host[index], direct.rgb[index], 2.0e-5f, "interval rgb should match direct");
+      if (std::isinf(direct.depth[index])) {
+        require(interval_depth_host[index] == direct.depth[index], "interval depth should be inf");
+      } else {
+        require_close(interval_depth_host[index], direct.depth[index], 2.0e-5f, "interval depth should match direct");
+      }
+      require_close(interval_opacity_host[index], direct.opacity[index], 2.0e-5f, "interval opacity should match direct");
     }
-    require_close(interval_opacity_host[index], direct.opacity[index], 2.0e-5f, "interval opacity should match direct");
   }
   if (interval_count != nullptr) {
     *interval_count = intervals.interval_count;

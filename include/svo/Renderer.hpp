@@ -52,6 +52,7 @@ struct RenderIntervalBuffer {
   std::size_t ray_count = 0;
   std::size_t interval_count = 0;
   bool forward_aux_valid = false;
+  bool used_bounded_emitter = false;
 };
 
 void render_volume_cuda(
@@ -159,6 +160,43 @@ void build_render_intervals_wide_cuda(
     const RenderOptions& options,
     RenderIntervalBuffer& intervals,
     CudaStreamHandle stream = nullptr);
+
+namespace experimental {
+
+// Reserve a batch-wide append pool with at most 256 staged intervals per ray.
+// Either limit can trigger a fresh exact two-pass build. Successful bounded
+// buffers use per-ray starts in offsets and counts in counts.
+void build_render_intervals_bounded_cuda(
+    const NodeDescriptor* nodes,
+    std::size_t num_nodes,
+    const std::uint32_t* leaf_payload_indices,
+    std::size_t num_leaves,
+    int max_depth,
+    const RootBounds& root_bounds,
+    const glm::vec3* origins,
+    const glm::vec3* directions,
+    std::size_t count,
+    const RenderOptions& options,
+    std::uint32_t capacity,
+    RenderIntervalBuffer& intervals,
+    CudaStreamHandle stream = nullptr);
+
+void build_render_intervals_bounded_cuda(
+    const WideNodeDescriptor* nodes,
+    std::size_t num_nodes,
+    const std::uint32_t* leaf_payload_indices,
+    std::size_t num_leaves,
+    int max_depth,
+    const RootBounds& root_bounds,
+    const glm::vec3* origins,
+    const glm::vec3* directions,
+    std::size_t count,
+    const RenderOptions& options,
+    std::uint32_t capacity,
+    RenderIntervalBuffer& intervals,
+    CudaStreamHandle stream = nullptr);
+
+}  // namespace experimental
 
 void render_volume_from_intervals_cuda(
     RenderIntervalBuffer& intervals,

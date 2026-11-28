@@ -129,6 +129,7 @@ class _RenderVolumeFunction:
         enable_empty_space_skipping: bool,
         render_strategy: str,
         coarse_occupancy: Any | None,
+        bounded_capacity: int | None = None,
     ) -> tuple[Any, Any, Any]:
         import torch
 
@@ -149,6 +150,7 @@ class _RenderVolumeFunction:
                         early_stop_transmittance,
                         False,
                         enable_empty_space_skipping,
+                        bounded_capacity,
                     )
                 else:
                     rgb, depth, opacity = tree._render_volume_torch(
