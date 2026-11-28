@@ -24,6 +24,7 @@ import os
 import struct
 import time
 import zlib
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -765,9 +766,13 @@ def refine_training_state(
     min_depth: int,
     max_leaf_growth: float,
     growth_policy: str,
+    backend: str = "reference",
+    profile_stage: Any = None,
 ) -> tuple[Any, Any, Any, Any, dict[str, int]]:
+    stage = profile_stage or nullcontext
     with torch.no_grad():
-        sigma, color = render_payloads(torch, raw_sigma, raw_color)
+        with stage("constrain_payloads"):
+            sigma, color = render_payloads(torch, raw_sigma, raw_color)
         result = svo.refine_octree(
             cuda_tree,
             sigma,
@@ -779,13 +784,17 @@ def refine_training_state(
             leaf_scores=sigma.detach(),
             max_leaf_growth=max_leaf_growth,
             growth_policy=growth_policy,
+            backend=backend,
+            _profile_stage=profile_stage,
         )
-        # Convert constrained payload values back to unconstrained optimizer parameters.
-        new_sigma = torch.clamp(result.sigma.detach(), min=1.0e-6)
-        new_color = torch.clamp(result.color.detach(), min=1.0e-6, max=1.0 - 1.0e-6)
-        raw_sigma = torch.log(torch.expm1(new_sigma)).detach().requires_grad_(True)
-        raw_color = torch.logit(new_color).detach().requires_grad_(True)
-        optimizer = make_optimizer(torch, raw_sigma, raw_color, learning_rate)
+        with stage("unconstrain_payloads"):
+            # Convert constrained payload values back to unconstrained optimizer parameters.
+            new_sigma = torch.clamp(result.sigma.detach(), min=1.0e-6)
+            new_color = torch.clamp(result.color.detach(), min=1.0e-6, max=1.0 - 1.0e-6)
+            raw_sigma = torch.log(torch.expm1(new_sigma)).detach().requires_grad_(True)
+            raw_color = torch.logit(new_color).detach().requires_grad_(True)
+        with stage("adam_reset"):
+            optimizer = make_optimizer(torch, raw_sigma, raw_color, learning_rate)
     return result.cuda_tree, raw_sigma, raw_color, optimizer, result.stats
 
 
@@ -1004,6 +1013,8 @@ def train(args: argparse.Namespace, *, initial_state: Any = None, profile: Any =
                 min_depth=args.min_depth,
                 max_leaf_growth=args.max_leaf_growth,
                 growth_policy=args.growth_policy,
+                backend=getattr(args, "refinement_backend", "reference"),
+                profile_stage=getattr(profile, "refinement_stage", None),
             )
             if profile is not None:
                 torch.cuda.synchronize()
@@ -1171,6 +1182,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Skip CPU TV edge rebuild above this leaf count; 0 forces rebuilding at any size.",
     )
     parser.add_argument("--log-every", type=int, default=20)
+    parser.add_argument(
+        "--refinement-backend", choices=("reference", "gpu"), default="reference",
+        help="Use experimental CUDA active-cell compaction for refinement.",
+    )
     parser.add_argument("--refine-every", type=int, default=500)
     parser.add_argument("--refine-warmup", type=int, default=500)
     parser.add_argument("--split-threshold", type=float, default=0.5)

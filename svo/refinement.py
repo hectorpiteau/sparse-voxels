@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -66,6 +67,31 @@ def _child_coord(coord: np.ndarray, child_size: int, child_index: int) -> np.nda
     )
 
 
+def _validate_refinement_options(
+    *,
+    tree_depth: int,
+    split_threshold: float,
+    prune_threshold: float,
+    merge_threshold: float | None,
+    min_depth: int,
+    max_depth: int,
+    max_leaf_growth: float,
+    growth_policy: str,
+) -> None:
+    if not (0 <= min_depth <= max_depth <= tree_depth):
+        raise ValueError("depth limits must satisfy 0 <= min_depth <= max_depth <= tree.max_depth")
+    if not np.isfinite(split_threshold) or not np.isfinite(prune_threshold):
+        raise ValueError("split_threshold and prune_threshold must be finite")
+    if split_threshold <= prune_threshold:
+        raise ValueError("split_threshold must be greater than prune_threshold")
+    if merge_threshold is not None and not np.isfinite(merge_threshold):
+        raise ValueError("merge_threshold must be finite when provided")
+    if max_leaf_growth <= 0.0 or not np.isfinite(max_leaf_growth):
+        raise ValueError("max_leaf_growth must be finite and positive")
+    if growth_policy not in {"error", "ranked"}:
+        raise ValueError("growth_policy must be 'error' or 'ranked'")
+
+
 def _build_refined_specs(
     tree: Any,
     scores: np.ndarray,
@@ -85,19 +111,11 @@ def _build_refined_specs(
 
     if old_count != int(tree.num_leaves):
         raise ValueError("tree.leaf_specs must contain one row per leaf")
-    if not (0 <= min_depth <= max_depth <= int(tree.max_depth)):
-        raise ValueError("depth limits must satisfy 0 <= min_depth <= max_depth <= tree.max_depth")
-    if not np.isfinite(split_threshold) or not np.isfinite(prune_threshold):
-        raise ValueError("split_threshold and prune_threshold must be finite")
-    if split_threshold <= prune_threshold:
-        raise ValueError("split_threshold must be greater than prune_threshold")
-    if merge_threshold is not None and not np.isfinite(merge_threshold):
-        raise ValueError("merge_threshold must be finite when provided")
-    if max_leaf_growth <= 0.0 or not np.isfinite(max_leaf_growth):
-        raise ValueError("max_leaf_growth must be finite and positive")
-    if growth_policy not in {"error", "ranked"}:
-        raise ValueError("growth_policy must be 'error' or 'ranked'")
-
+    _validate_refinement_options(
+        tree_depth=int(tree.max_depth), split_threshold=split_threshold, prune_threshold=prune_threshold,
+        merge_threshold=merge_threshold, min_depth=min_depth, max_depth=max_depth,
+        max_leaf_growth=max_leaf_growth, growth_policy=growth_policy,
+    )
     split_candidates = (scores >= float(split_threshold)) & (depths < max_depth)
     prune = (scores <= float(prune_threshold)) & (depths >= min_depth) & ~split_candidates
     split = split_candidates.copy()
@@ -255,6 +273,7 @@ def _remap_torch_payloads(
     scores: np.ndarray,
     new_from_old: np.ndarray,
     merge_rows: dict[int, list[int]],
+    stage: Any,
 ) -> tuple[Any, Any]:
     import torch
 
@@ -265,21 +284,178 @@ def _remap_torch_payloads(
     if sigma.device != color.device:
         raise ValueError("sigma and color must be on the same device")
     with torch.no_grad():
-        source = torch.as_tensor(new_from_old.astype(np.int64), device=sigma.device, dtype=torch.long)
-        new_sigma = sigma.detach().index_select(0, source).clone()
-        new_color = color.detach().index_select(0, source).clone()
-        score_tensor = torch.as_tensor(scores, device=sigma.device, dtype=sigma.dtype)
-        for new_index, old_indices in merge_rows.items():
-            old_tensor = torch.as_tensor(old_indices, device=sigma.device, dtype=torch.long)
-            weights = torch.clamp_min(score_tensor.index_select(0, old_tensor), 0)
-            weight_sum = weights.sum()
-            if bool((weight_sum > 0).item()):
-                normalized = weights / weight_sum
-                new_sigma[new_index] = (sigma.detach().index_select(0, old_tensor) * normalized).sum()
-                new_color[new_index] = (color.detach().index_select(0, old_tensor) * normalized[:, None]).sum(dim=0)
-            else:
-                new_sigma[new_index] = sigma.detach().index_select(0, old_tensor).mean()
-                new_color[new_index] = color.detach().index_select(0, old_tensor).mean(dim=0)
+        with stage("payload_h2d"):
+            source = torch.as_tensor(new_from_old.astype(np.int64), device=sigma.device, dtype=torch.long)
+        with stage("payload_gather"):
+            new_sigma = sigma.detach().index_select(0, source).clone()
+            new_color = color.detach().index_select(0, source).clone()
+        with stage("merge_scores_h2d"):
+            score_tensor = torch.as_tensor(scores, device=sigma.device, dtype=sigma.dtype)
+        with stage("payload_merges"):
+            for new_index, old_indices in merge_rows.items():
+                old_tensor = torch.as_tensor(old_indices, device=sigma.device, dtype=torch.long)
+                weights = torch.clamp_min(score_tensor.index_select(0, old_tensor), 0)
+                weight_sum = weights.sum()
+                if bool((weight_sum > 0).item()):
+                    normalized = weights / weight_sum
+                    new_sigma[new_index] = (sigma.detach().index_select(0, old_tensor) * normalized).sum()
+                    new_color[new_index] = (color.detach().index_select(0, old_tensor) * normalized[:, None]).sum(dim=0)
+                else:
+                    new_sigma[new_index] = sigma.detach().index_select(0, old_tensor).mean()
+                    new_color[new_index] = color.detach().index_select(0, old_tensor).mean(dim=0)
+    return new_sigma, new_color
+
+
+def _complete_merge_groups(
+    coords: Any, depths: Any, eligible: Any, tree_depth: int,
+) -> tuple[Any, Any]:
+    import torch
+
+    ids = eligible.nonzero(as_tuple=True)[0]
+    parent_depths = depths[ids] - 1
+    parent_shifts = tree_depth - parent_depths
+    parent_cells = coords[ids] >> parent_shifts[:, None]
+    keys = torch.cat((parent_depths[:, None], parent_cells), dim=1)
+    parents, group_ids, counts = torch.unique(keys, dim=0, return_inverse=True, return_counts=True)
+    # Keep ascending old leaf IDs within each parent for its representative and reduction.
+    starts = counts.cumsum(0) - counts
+    complete = (counts == 8).nonzero(as_tuple=True)[0]
+    octants = torch.arange(8, device=coords.device)
+    ordered_ids = ids[group_ids.argsort(stable=True)]
+    groups = ordered_ids[starts[complete, None] + octants]
+    offsets = (coords[groups] >> (tree_depth - depths[groups])[:, :, None]) & 1
+    slots = offsets[..., 0] | (offsets[..., 1] << 1) | (offsets[..., 2] << 2)
+    distinct = (slots.sort(dim=1).values == octants).all(dim=1)
+    parents = parents[complete[distinct]]
+    parent_coords = parents[:, 1:] << (tree_depth - parents[:, :1])
+    return groups[distinct], parent_coords
+
+
+def _compact_active_cells(
+    coords: Any,
+    depths: Any,
+    scores: Any,
+    *,
+    tree_depth: int,
+    split_threshold: float,
+    prune_threshold: float,
+    merge_threshold: float | None,
+    min_depth: int,
+    max_depth: int,
+    max_leaf_growth: float,
+    growth_policy: str,
+) -> tuple[Any, Any, Any, Any, dict[str, int]]:
+    """Emit provisional leaf specs and lineage in input-leaf order."""
+    import torch
+
+    old_count = depths.numel()
+    split = (scores >= split_threshold) & (depths < max_depth)
+    prune = (scores <= prune_threshold) & (depths >= min_depth) & ~split
+    split_ids = split.nonzero(as_tuple=True)[0]
+    split_candidate_count = split_ids.numel()
+    pruned_count = int(prune.sum().item())
+    max_new_count = int(np.ceil(old_count * max_leaf_growth))
+    # Like the reference, rank against the post-prune budget before any merges reclaim rows.
+    if growth_policy == "ranked":
+        split_budget = max(0, (max_new_count - (old_count - pruned_count)) // 7)
+        if split_candidate_count > split_budget:
+            rank = scores[split_ids].argsort(descending=True, stable=True)
+            split_ids = split_ids[rank[:split_budget]]
+            split.zero_()
+            split[split_ids] = True
+
+    groups = torch.empty((0, 8), dtype=torch.long, device=coords.device)
+    parent_coords = coords[:0]
+    if merge_threshold is not None:
+        merge_eligible = ~split & ~prune & (depths > min_depth) & (scores <= merge_threshold)
+        groups, parent_coords = _complete_merge_groups(coords, depths, merge_eligible, tree_depth)
+
+    split_count = split_ids.numel()
+    merge_count = groups.shape[0]
+    new_count = old_count - pruned_count + 7 * (split_count - merge_count)
+    if new_count > max_new_count:
+        raise ValueError("refinement would exceed max_leaf_growth")
+
+    # Each old row emits zero, one, or eight rows. The prefix sum preserves input-leaf order.
+    emission_counts = torch.ones_like(depths)
+    emission_counts.masked_fill_(prune, 0)
+    emission_counts[split_ids] = 8
+    emission_counts[groups[:, 1:]] = 0
+    starts = emission_counts.cumsum(0, dtype=torch.int32) - emission_counts
+    old_to_new = torch.where(emission_counts > 0, starts, -1)
+    parents = starts[groups[:, 0]]
+    old_to_new[groups] = parents[:, None]
+    new_from_old = torch.repeat_interleave(emission_counts, output_size=new_count)
+    new_specs = torch.cat((coords[new_from_old], depths[new_from_old, None]), dim=1)
+    new_specs[parents, :3] = parent_coords
+    new_specs[parents, 3] -= 1
+
+    octants = torch.arange(8, device=coords.device, dtype=torch.int32)
+    offsets = (octants[:, None] >> torch.arange(3, device=coords.device, dtype=torch.int32)) & 1
+    child_rows = starts[split_ids, None] + octants
+    child_depths = depths[split_ids] + 1
+    child_sizes = 1 << (tree_depth - child_depths)
+    new_specs[child_rows, :3] += child_sizes[:, None, None] * offsets
+    new_specs[child_rows, 3] = child_depths[:, None]
+
+    stats = {
+        "old_leaves": old_count,
+        "new_leaves": new_count,
+        "split_candidates": split_candidate_count,
+        "split_leaves": split_count,
+        "deferred_split_leaves": split_candidate_count - split_count,
+        "pruned_leaves": pruned_count,
+        "merged_groups": merge_count,
+    }
+    return new_specs, old_to_new, new_from_old, groups, stats
+
+
+def _leaf_scores_device(sigma: Any, leaf_scores: Any | None, num_leaves: int) -> Any:
+    import torch
+
+    if leaf_scores is None:
+        scores = sigma.detach().clamp_min(0)
+    elif torch.is_tensor(leaf_scores):
+        scores = leaf_scores.detach()
+    else:
+        scores = np.asarray(leaf_scores, dtype=np.float32)
+    scores = torch.as_tensor(scores, device=sigma.device, dtype=torch.float32).reshape(-1)
+    if scores.numel() != num_leaves:
+        raise ValueError("leaf_scores must have shape (num_leaves,)")
+    if not torch.isfinite(scores).all().item():
+        raise ValueError("leaf_scores must contain only finite values")
+    return scores
+
+
+def _remap_compact_payloads(
+    sigma: Any,
+    color: Any,
+    scores: Any,
+    sources: np.ndarray,
+    merge_targets: np.ndarray,
+    groups: Any,
+    stage: Any,
+) -> tuple[Any, Any]:
+    import torch
+
+    with stage("payload_h2d"):
+        source = torch.as_tensor(sources, device=sigma.device)
+        targets = torch.as_tensor(merge_targets, device=sigma.device, dtype=torch.long)
+    with stage("payload_gather"):
+        new_sigma = sigma.detach().index_select(0, source)
+        new_color = color.detach().index_select(0, source)
+    if groups.numel():
+        with stage("payload_merges"):
+            sibling_sigma = sigma.detach()[groups]
+            sibling_color = color.detach()[groups]
+            weights = scores[groups].to(dtype=sigma.dtype).clamp_min(0)
+            totals = weights.sum(dim=1, keepdim=True)
+            positive = totals > 0
+            normalized = weights / torch.where(positive, totals, 1)
+            weighted_sigma = (sibling_sigma * normalized).sum(dim=1)
+            weighted_color = (sibling_color * normalized[..., None]).sum(dim=1)
+            new_sigma[targets] = torch.where(positive[:, 0], weighted_sigma, sibling_sigma.mean(dim=1))
+            new_color[targets] = torch.where(positive, weighted_color, sibling_color.mean(dim=1)).to(color.dtype)
     return new_sigma, new_color
 
 
@@ -329,17 +505,24 @@ def refine_octree(
     leaf_scores: Any | None = None,
     max_leaf_growth: float = 2.0,
     growth_policy: str = "error",
+    backend: str = "reference",
+    _profile_stage: Any = None,
 ) -> RefinementResult:
     """Rebuild an adaptive octree from split/prune/merge leaf decisions.
 
     ``growth_policy="error"`` rejects a rebuild that exceeds
     ``max_leaf_growth``. ``growth_policy="ranked"`` defers the lowest-scoring
     split candidates until the selected splits fit the same limit.
+    The experimental ``backend="gpu"`` uses active-cell compaction and batched
+    payload emission for CUDA floating-point tensors. The octree is built
+    on the host in both backends.
     """
 
     if getattr(tree_or_cuda_tree, "branching", None) != "octree8":
         raise NotImplementedError("adaptive refinement currently supports only octree8 trees")
-    _validate_identity_payloads(tree_or_cuda_tree)
+    stage = _profile_stage or nullcontext
+    with stage("identity_cpu"):
+        _validate_identity_payloads(tree_or_cuda_tree)
 
     num_leaves = int(tree_or_cuda_tree.num_leaves)
     if _is_torch_tensor(sigma) or _is_torch_tensor(color):
@@ -363,54 +546,99 @@ def refine_octree(
             raise ValueError("sigma and color must have one row per leaf")
         tensor_mode = False
 
-    scores = _leaf_scores_cpu(tree_or_cuda_tree, sigma, leaf_scores)
-    target_max_depth = int(tree_or_cuda_tree.max_depth) if max_depth is None else int(max_depth)
-    (
-        new_coords,
-        new_depths,
-        new_payload_indices,
-        old_to_new,
-        new_from_old,
-        merge_rows,
-        stats,
-    ) = _build_refined_specs(
-        tree_or_cuda_tree,
-        scores,
-        split_threshold=float(split_threshold),
-        prune_threshold=float(prune_threshold),
+    if backend not in {"reference", "gpu"}:
+        raise ValueError("backend must be 'reference' or 'gpu'")
+
+    tree_depth = int(tree_or_cuda_tree.max_depth)
+    options = dict(
+        split_threshold=float(split_threshold), prune_threshold=float(prune_threshold),
         merge_threshold=None if merge_threshold is None else float(merge_threshold),
-        min_depth=int(min_depth),
-        max_depth=target_max_depth,
-        max_leaf_growth=float(max_leaf_growth),
-        growth_policy=growth_policy,
+        min_depth=int(min_depth), max_depth=tree_depth if max_depth is None else int(max_depth),
+        max_leaf_growth=float(max_leaf_growth), growth_policy=growth_policy,
     )
-
-    cpu_tree = tree_or_cuda_tree.to("cpu") if hasattr(tree_or_cuda_tree, "_render_volume_torch") else tree_or_cuda_tree
-    provisional_new_from_old = new_from_old
-    provisional_tree = type(cpu_tree).from_leaf_specs(
-        new_coords,
-        new_depths,
-        new_payload_indices,
-        max_depth=int(tree_or_cuda_tree.max_depth),
-        root_bounds=tree_or_cuda_tree.root_bounds,
-        branching="octree8",
-    )
-    new_tree, payload_order, old_to_new, canonical_new_from_old = _canonicalize_refined_tree(
-        type(cpu_tree),
-        provisional_tree,
-        old_to_new,
-        new_from_old,
-        tree_or_cuda_tree.root_bounds,
-    )
-
-    if tensor_mode:
-        new_sigma, new_color = _remap_torch_payloads(sigma, color, scores, provisional_new_from_old, merge_rows)
+    if backend == "gpu":
+        if not tensor_mode:
+            raise TypeError("backend='gpu' requires a CUDA-owned octree and CUDA tensors")
+        if not sigma.is_floating_point() or not color.is_floating_point():
+            raise TypeError("backend='gpu' requires floating-point sigma and color")
+        if sigma.ndim != 1 or color.ndim != 2 or color.shape[1] != 3:
+            raise ValueError("sigma and color must have shape (num_leaves,) and (num_leaves, 3)")
+        if sigma.device != color.device or sigma.device.index != tree_or_cuda_tree.device_index:
+            raise ValueError("sigma, color, and the octree must be on the same CUDA device")
         import torch
 
-        payload_order_tensor = torch.as_tensor(payload_order, device=new_sigma.device, dtype=torch.long)
-        new_sigma = new_sigma.index_select(0, payload_order_tensor)
-        new_color = new_color.index_select(0, payload_order_tensor)
-        cuda_tree = new_tree.to("cuda")
+        from ._svo import Octree
+
+        _validate_refinement_options(tree_depth=tree_depth, **options)
+        with stage("score_device"):
+            scores = _leaf_scores_device(sigma, leaf_scores, num_leaves)
+        with stage("leaf_specs_h2d"):
+            coords, depths, _ = tree_or_cuda_tree.leaf_specs
+            if len(depths) != num_leaves:
+                raise ValueError("tree.leaf_specs must contain one row per leaf")
+            coords_gpu = torch.as_tensor(coords, device=sigma.device)
+            depths_gpu = torch.as_tensor(depths, device=sigma.device)
+        with stage("compact_and_emit_gpu"):
+            specs_gpu, old_to_new_gpu, sources_gpu, merge_groups, stats = _compact_active_cells(
+                coords_gpu, depths_gpu, scores, tree_depth=tree_depth, **options,
+            )
+        with stage("specs_and_maps_d2h"):
+            specs = specs_gpu.cpu().numpy()
+            new_coords = np.ascontiguousarray(specs[:, :3])
+            new_depths = np.ascontiguousarray(specs[:, 3])
+            old_to_new = old_to_new_gpu.cpu().numpy()
+            new_from_old = sources_gpu.cpu().numpy()
+            merge_representatives = merge_groups[:, 0].cpu().numpy()
+            new_payload_indices = np.arange(len(specs), dtype=np.int32)
+        tree_type = Octree
+    else:
+        with stage("score_cpu"):
+            scores = _leaf_scores_cpu(tree_or_cuda_tree, sigma, leaf_scores)
+        with stage("plan_and_emit_cpu"):
+            (
+                new_coords, new_depths, new_payload_indices, old_to_new, new_from_old, merge_rows, stats,
+            ) = _build_refined_specs(tree_or_cuda_tree, scores, **options)
+
+        with stage("old_host_tree_copy"):
+            cpu_tree = tree_or_cuda_tree.to("cpu") if tensor_mode else tree_or_cuda_tree
+            tree_type = type(cpu_tree)
+
+    provisional_new_from_old = new_from_old
+    with stage("host_build"):
+        provisional_tree = tree_type.from_leaf_specs(
+            new_coords,
+            new_depths,
+            new_payload_indices,
+            max_depth=int(tree_or_cuda_tree.max_depth),
+            root_bounds=tree_or_cuda_tree.root_bounds,
+            branching="octree8",
+        )
+    with stage("host_canonicalize"):
+        new_tree, payload_order, old_to_new, canonical_new_from_old = _canonicalize_refined_tree(
+            tree_type,
+            provisional_tree,
+            old_to_new,
+            new_from_old,
+            tree_or_cuda_tree.root_bounds,
+        )
+
+    if backend == "gpu":
+        new_sigma, new_color = _remap_compact_payloads(
+            sigma, color, scores, canonical_new_from_old, old_to_new[merge_representatives], merge_groups, stage,
+        )
+        with stage("tree_h2d"), torch.cuda.device(sigma.device):
+            cuda_tree = new_tree.to("cuda")
+    elif tensor_mode:
+        new_sigma, new_color = _remap_torch_payloads(sigma, color, scores, provisional_new_from_old, merge_rows, stage)
+        import torch
+
+        with stage("order_h2d"):
+            payload_order_tensor = torch.as_tensor(payload_order, device=new_sigma.device, dtype=torch.long)
+        with stage("payload_order_gather"):
+            new_sigma = new_sigma.index_select(0, payload_order_tensor)
+            new_color = new_color.index_select(0, payload_order_tensor)
+        with stage("tree_h2d"):
+            cuda_tree = new_tree.to("cuda")
     else:
         new_sigma, new_color = _remap_numpy_payloads(sigma, color, scores, provisional_new_from_old, merge_rows)
         new_sigma = new_sigma[payload_order]
