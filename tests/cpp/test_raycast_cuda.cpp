@@ -575,6 +575,29 @@ void test_coarse_accelerated_raycast_matches_default() {
 #endif
 }
 
+void test_coarse_raycast_keeps_short_macro_cell_crossing() {
+#if SVO_ENABLE_CUDA
+  svo::BuildOptions options;
+  options.max_depth = 6;
+  const std::vector<glm::ivec3> coordinates{{28, 24, 27}};
+  const std::vector<glm::vec3> origins{{-0.349999994f, 0.33719039f, 0.31088835f}};
+  const std::vector<glm::vec3> directions{{0.986178875f, 0.0480805896f, 0.15855445f}};
+  const auto tree = svo::Octree::from_voxels_cpu(coordinates, {17u}, options);
+  svo::RaycastOptions ray_options;
+  ray_options.return_payload_indices = true;
+  const auto direct = raycast_cuda_reference(tree, origins, directions, ray_options);
+  require(direct.hit_mask[0] == 1u, "benchmark corner ray should hit");
+  for (const int resolution : {16, 32, 64}) {
+    const auto coarse = raycast_cuda_reference(tree, origins, directions, ray_options, true, resolution);
+    require(coarse.hit_mask == direct.hit_mask, "coarse raycast should retain a short macro-cell crossing");
+    require(coarse.leaf_ids == direct.leaf_ids, "coarse grazing ray payload ID");
+    require_float_matches(coarse.t[0], direct.t[0], "coarse grazing ray hit time");
+    require_vec_matches(coarse.positions[0], direct.positions[0], "coarse grazing ray position");
+    require(coarse.depths[0] == direct.depths[0], "coarse grazing ray depth");
+  }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -585,5 +608,6 @@ int main() {
   test_bad_launcher_inputs_fail();
   test_wide_raycast_matches_cpu();
   test_coarse_accelerated_raycast_matches_default();
+  test_coarse_raycast_keeps_short_macro_cell_crossing();
   return 0;
 }

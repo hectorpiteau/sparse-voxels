@@ -1,0 +1,5 @@
+revision,scene,rays,octree8_intervals,wide4_intervals,rays_with_count_delta,octree8_only_intervals,wide4_only_intervals,max_octree8_only_length,max_wide4_only_length,max_matched_endpoint_delta,max_rgb_abs_error,max_opacity_abs_error,max_finite_depth_abs_error,finite_vs_infinite_depth_mismatches,rays_rgb_error_gt_2e-5,rays_opacity_error_gt_2e-5,rays_finite_depth_error_gt_2e-5
+d33e66a,sparse_random,65536,119820,119816,4,4,0,7.74860382e-07,0,3.07559967e-05,1.67419203e-05,1.76522881e-05,0.000586748123,1,0,0,30
+d33e66a,sphere,65536,3003344,3003280,66,65,1,1.43051147e-06,1.1920929e-07,3.07559967e-05,2.53617764e-05,2.20537186e-05,1.05500221e-05,0,1,1,0
+validation,sparse_random,65536,119820,119820,0,0,0,0,0,0,0,0,0,0,0,0,0
+validation,sphere,65536,3003344,3003344,0,0,0,0,0,0,5.96046448e-08,5.96046448e-08,1.1920929e-07,0,0,0,0

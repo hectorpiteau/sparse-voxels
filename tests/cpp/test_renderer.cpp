@@ -233,6 +233,23 @@ void test_wide_render_matches_octree8() {
   }
 }
 
+void test_wide_near_parallel_ray_keeps_starting_cell() {
+  svo::BuildOptions build_options;
+  build_options.max_depth = 4;
+  build_options.branching = svo::BranchingMode::Wide4;
+  const auto tree = svo::Octree::from_voxels_cpu({{3, 0, 0}}, build_options);
+  const glm::vec3 origin{0.25f - 2.0e-7f, 0.01f, 0.03f};
+  const glm::vec3 direction{4.0e-6f, 1.0f, 0.0f};
+  const float sigma = 1.0f;
+  const float color[] = {1.0f, 0.0f, 0.0f};
+  const auto result = svo::render_volume_cpu(tree, {origin}, {direction}, &sigma, color, 1);
+  const float crossing = (0.25f - origin.x) / direction.x;
+  const float opacity = 1.0f - std::exp(-crossing);
+  require_near(result.opacity[0], opacity, kTolerance, "near-parallel ray opacity");
+  require_vec_near(result.rgb[0], {opacity, 0.0f, 0.0f}, kTolerance, "near-parallel ray RGB");
+  require_near(result.depth[0], 0.5f * crossing, kTolerance, "near-parallel ray depth");
+}
+
 }  // namespace
 
 int main() {
@@ -243,5 +260,6 @@ int main() {
   test_ray_batch_shape_is_preserved();
   test_invalid_inputs_fail_clearly();
   test_wide_render_matches_octree8();
+  test_wide_near_parallel_ray_keeps_starting_cell();
   return 0;
 }

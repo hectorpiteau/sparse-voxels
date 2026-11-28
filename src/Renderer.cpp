@@ -126,25 +126,45 @@ bool intersect_aabb(
       intersect_axis(origin.z, direction.z, bounds.min.z, bounds.max.z, t_near, t_far) && t_far >= 0.0f;
 }
 
-int local_cell_for_position(float position, float min_bound, float cell_size, float walk_direction) noexcept {
+struct WideDdaAxis {
+  float origin;
+  float direction;
+  float min_bound;
+  float cell_size;
+  int cell;
+  int step;
+  float next_t;
+
+  void update_crossing() noexcept {
+    const int plane = cell + (step > 0 ? 1 : 0);
+    // The parent span supplies the exit time at the outer grid face.
+    next_t = step == 0 || plane <= 0 || plane >= 4
+        ? std::numeric_limits<float>::infinity()
+        : (min_bound + cell_size * static_cast<float>(plane) - origin) / direction;
+  }
+
+  void advance() noexcept {
+    cell += step;
+    update_crossing();
+  }
+};
+
+WideDdaAxis make_wide_dda_axis(
+    float origin, float direction, float min_bound, float cell_size, float start_t) noexcept {
+  const int step = std::fabs(direction) <= kEpsilon ? 0 : (direction > 0.0f ? 1 : -1);
+  const float position = step == 0 ? origin : std::fma(direction, start_t, origin);
   const float local = (position - min_bound) / cell_size;
   const float rounded = std::round(local);
-  if (std::fabs(local - rounded) <= 8.0f * kEpsilon) {
-    const int boundary = static_cast<int>(rounded);
-    if (boundary <= 0) {
-      return 0;
-    }
-    if (boundary >= 4) {
-      return 3;
-    }
-    return walk_direction < -kEpsilon ? boundary - 1 : boundary;
+  int cell = std::clamp(static_cast<int>(std::floor(local)), 0, 3);
+  if (rounded > 0.0f && rounded < 4.0f && std::fabs(local - rounded) <= 8.0f * kEpsilon) {
+    // A near-parallel ray can spend substantial time on either side of the plane.
+    const float boundary = min_bound + cell_size * rounded;
+    const bool high = step == 0 ? origin >= boundary : ((boundary - origin) / direction <= start_t) == (step > 0);
+    cell = static_cast<int>(rounded) - (high ? 0 : 1);
   }
-  return std::clamp(static_cast<int>(std::floor(local)), 0, 3);
-}
-
-void advance_axis(int& cell, int step, float& next_t, float delta_t) noexcept {
-  cell += step;
-  next_t += delta_t;
+  WideDdaAxis axis{origin, direction, min_bound, cell_size, cell, step, 0.0f};
+  axis.update_crossing();
+  return axis;
 }
 
 template <typename Visitor>
@@ -154,98 +174,38 @@ bool visit_wide_cells_dda(
     const glm::vec3& direction,
     float t_near,
     float t_far,
-    bool reverse,
     Visitor&& visitor) {
-  const float clipped_near = std::max(t_near, 0.0f);
-  if (t_far < clipped_near) {
+  float current_t = std::max(t_near, 0.0f);
+  if (current_t >= t_far) {
     return true;
   }
 
-  const float base_t = reverse ? t_far : clipped_near;
-  const float max_s = t_far - clipped_near;
-  const glm::vec3 walk_origin = origin + direction * base_t;
-  const glm::vec3 walk_direction = reverse ? -direction : direction;
   const glm::vec3 cell_size = (bounds.max - bounds.min) * 0.25f;
-
-  int cell_x = local_cell_for_position(walk_origin.x, bounds.min.x, cell_size.x, walk_direction.x);
-  int cell_y = local_cell_for_position(walk_origin.y, bounds.min.y, cell_size.y, walk_direction.y);
-  int cell_z = local_cell_for_position(walk_origin.z, bounds.min.z, cell_size.z, walk_direction.z);
-
-  const auto axis_setup = [](float origin_axis,
-                             float direction_axis,
-                             float min_bound,
-                             float cell_size_axis,
-                             int cell,
-                             int& step,
-                             float& next_s,
-                             float& delta_s) {
-    if (std::fabs(direction_axis) <= kEpsilon) {
-      step = 0;
-      next_s = std::numeric_limits<float>::infinity();
-      delta_s = std::numeric_limits<float>::infinity();
-      return;
-    }
-    step = direction_axis > 0.0f ? 1 : -1;
-    const int boundary_index = step > 0 ? cell + 1 : cell;
-    const float boundary = min_bound + cell_size_axis * static_cast<float>(boundary_index);
-    next_s = (boundary - origin_axis) / direction_axis;
-    if (next_s < 0.0f && next_s > -8.0f * kEpsilon) {
-      next_s = 0.0f;
-    }
-    delta_s = cell_size_axis / std::fabs(direction_axis);
-  };
-
-  int step_x = 0;
-  int step_y = 0;
-  int step_z = 0;
-  float next_x = 0.0f;
-  float next_y = 0.0f;
-  float next_z = 0.0f;
-  float delta_x = 0.0f;
-  float delta_y = 0.0f;
-  float delta_z = 0.0f;
-  axis_setup(walk_origin.x, walk_direction.x, bounds.min.x, cell_size.x, cell_x, step_x, next_x, delta_x);
-  axis_setup(walk_origin.y, walk_direction.y, bounds.min.y, cell_size.y, cell_y, step_y, next_y, delta_y);
-  axis_setup(walk_origin.z, walk_direction.z, bounds.min.z, cell_size.z, cell_z, step_z, next_z, delta_z);
-
-  float current_s = 0.0f;
-  for (int iteration = 0; iteration < 96; ++iteration) {
-    if (cell_x < 0 || cell_x >= 4 || cell_y < 0 || cell_y >= 4 || cell_z < 0 || cell_z >= 4 ||
-        current_s > max_s + kEpsilon) {
-      break;
-    }
-
-    const float next_s = std::min({next_x, next_y, next_z, max_s});
-    const int child_index = cell_x | (cell_y << 2) | (cell_z << 4);
-    const glm::vec3 child_min =
-        bounds.min + cell_size * glm::vec3{static_cast<float>(cell_x), static_cast<float>(cell_y), static_cast<float>(cell_z)};
-    WideDdaCell cell;
-    cell.child_index = child_index;
-    cell.bounds = {child_min, child_min + cell_size};
-    if (reverse) {
-      cell.t_near = base_t - next_s;
-      cell.t_far = base_t - current_s;
-    } else {
-      cell.t_near = base_t + current_s;
-      cell.t_far = base_t + next_s;
-    }
+  auto x = make_wide_dda_axis(origin.x, direction.x, bounds.min.x, cell_size.x, current_t);
+  auto y = make_wide_dda_axis(origin.y, direction.y, bounds.min.y, cell_size.y, current_t);
+  auto z = make_wide_dda_axis(origin.z, direction.z, bounds.min.z, cell_size.z, current_t);
+  while (current_t < t_far) {
+    const float crossing = std::min({x.next_t, y.next_t, z.next_t});
+    const float next_t = std::max(current_t, std::min(crossing, t_far));
+    const int child_index = x.cell | (y.cell << 2) | (z.cell << 4);
+    const glm::vec3 child_min = bounds.min + cell_size * glm::vec3(x.cell, y.cell, z.cell);
+    const WideDdaCell cell{child_index, {child_min, child_min + cell_size}, current_t, next_t};
     if (!visitor(cell)) {
       return false;
     }
-    if (next_s >= max_s - kEpsilon) {
+    if (crossing >= t_far) {
       break;
     }
 
-    current_s = next_s;
-    if (next_x <= next_y + kEpsilon && next_x <= next_z + kEpsilon) {
-      advance_axis(cell_x, step_x, next_x, delta_x);
-    } else if (next_y <= next_z + kEpsilon) {
-      advance_axis(cell_y, step_y, next_y, delta_y);
+    current_t = next_t;
+    if (x.next_t == crossing) {
+      x.advance();
+    } else if (y.next_t == crossing) {
+      y.advance();
     } else {
-      advance_axis(cell_z, step_z, next_z, delta_z);
+      z.advance();
     }
   }
-
   return true;
 }
 
@@ -477,7 +437,7 @@ void traverse_wide_node(
   const std::uint64_t leaf_mask = descriptor.leaf_mask();
   const std::uint64_t internal_mask = descriptor.internal_child_mask();
 
-  visit_wide_cells_dda(bounds, origin, direction, node_t_near, node_t_far, false, [&](const WideDdaCell& cell) {
+  visit_wide_cells_dda(bounds, origin, direction, node_t_near, node_t_far, [&](const WideDdaCell& cell) {
     if (accum.transmittance <= options.early_stop_transmittance) {
       if (options.stats != nullptr) {
         add_stat(options.stats->early_terminations);

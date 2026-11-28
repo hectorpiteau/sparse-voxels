@@ -9,18 +9,20 @@
 
 #include <svo/Error.hpp>
 
+#include "GridDda.cuh"
+
 namespace svo {
 namespace {
+
+using detail::AabbDevice;
+using detail::GridDdaStateDevice;
+using detail::make_grid_dda_state_device;
+using detail::next_grid_dda_cell_device;
 
 constexpr float kEpsilon = 1.0e-6f;
 constexpr int kMaxDepth = 30;
 constexpr int kMaxStackEntries = 8 * (kMaxDepth + 1);
 constexpr int kMaxWideStackEntries = 64 * ((kMaxDepth / 2) + 1);
-
-struct AabbDevice {
-  glm::vec3 min;
-  glm::vec3 max;
-};
 
 struct StackEntry {
   std::size_t node_index;
@@ -51,36 +53,6 @@ struct WideDdaStateDevice {
   bool reverse = false;
   AabbDevice bounds{};
   glm::vec3 cell_size{0.0f, 0.0f, 0.0f};
-  float base_t = 0.0f;
-  float max_s = 0.0f;
-  float current_s = 0.0f;
-  int cell_x = 0;
-  int cell_y = 0;
-  int cell_z = 0;
-  int step_x = 0;
-  int step_y = 0;
-  int step_z = 0;
-  float next_x = 0.0f;
-  float next_y = 0.0f;
-  float next_z = 0.0f;
-  float delta_x = 0.0f;
-  float delta_y = 0.0f;
-  float delta_z = 0.0f;
-};
-
-struct MacroDdaCellDevice {
-  int x = 0;
-  int y = 0;
-  int z = 0;
-  float t_near = 0.0f;
-  float t_far = 0.0f;
-};
-
-struct MacroDdaStateDevice {
-  bool valid = false;
-  glm::vec3 min_bound{0.0f, 0.0f, 0.0f};
-  glm::vec3 cell_size{0.0f, 0.0f, 0.0f};
-  int resolution = 0;
   float base_t = 0.0f;
   float max_s = 0.0f;
   float current_s = 0.0f;
@@ -206,10 +178,6 @@ __device__ int clamp_cell_device(int cell) noexcept {
   return max(0, min(3, cell));
 }
 
-__device__ int clamp_macro_cell_device(int cell, int resolution) noexcept {
-  return max(0, min(resolution - 1, cell));
-}
-
 __device__ int local_cell_for_position_device(
     float position,
     float min_bound,
@@ -228,27 +196,6 @@ __device__ int local_cell_for_position_device(
     return walk_direction < -kEpsilon ? boundary - 1 : boundary;
   }
   return clamp_cell_device(static_cast<int>(floorf(local)));
-}
-
-__device__ int macro_cell_for_position_device(
-    float position,
-    float min_bound,
-    float cell_size,
-    float walk_direction,
-    int resolution) noexcept {
-  const float local = (position - min_bound) / cell_size;
-  const float rounded = roundf(local);
-  if (fabsf(local - rounded) <= 8.0f * kEpsilon) {
-    const int boundary = static_cast<int>(rounded);
-    if (boundary <= 0) {
-      return 0;
-    }
-    if (boundary >= resolution) {
-      return resolution - 1;
-    }
-    return walk_direction < -kEpsilon ? boundary - 1 : boundary;
-  }
-  return clamp_macro_cell_device(static_cast<int>(floorf(local)), resolution);
 }
 
 __device__ void setup_wide_dda_axis_device(
@@ -330,99 +277,6 @@ __device__ WideDdaStateDevice make_wide_dda_state_device(
       state.next_z,
       state.delta_z);
   return state;
-}
-
-__device__ MacroDdaStateDevice make_macro_dda_state_device(
-    const CoarseOccupancyDeviceView& occupancy,
-    const glm::vec3& origin,
-    const glm::vec3& direction,
-    float t_near,
-    float t_far) noexcept {
-  MacroDdaStateDevice state;
-  const int resolution = occupancy.resolution;
-  if (occupancy.words == nullptr || (resolution != 16 && resolution != 32 && resolution != 64)) {
-    return state;
-  }
-  const float clipped_near = fmaxf(t_near, 0.0f);
-  if (t_far < clipped_near) {
-    return state;
-  }
-
-  state.valid = true;
-  state.resolution = resolution;
-  state.min_bound = occupancy.min_bound;
-  state.base_t = clipped_near;
-  state.max_s = t_far - clipped_near;
-  state.cell_size = (occupancy.max_bound - occupancy.min_bound) / static_cast<float>(resolution);
-  const glm::vec3 walk_origin = origin + direction * state.base_t;
-
-  state.cell_x = macro_cell_for_position_device(walk_origin.x, state.min_bound.x, state.cell_size.x, direction.x, resolution);
-  state.cell_y = macro_cell_for_position_device(walk_origin.y, state.min_bound.y, state.cell_size.y, direction.y, resolution);
-  state.cell_z = macro_cell_for_position_device(walk_origin.z, state.min_bound.z, state.cell_size.z, direction.z, resolution);
-
-  setup_wide_dda_axis_device(
-      walk_origin.x,
-      direction.x,
-      state.min_bound.x,
-      state.cell_size.x,
-      state.cell_x,
-      state.step_x,
-      state.next_x,
-      state.delta_x);
-  setup_wide_dda_axis_device(
-      walk_origin.y,
-      direction.y,
-      state.min_bound.y,
-      state.cell_size.y,
-      state.cell_y,
-      state.step_y,
-      state.next_y,
-      state.delta_y);
-  setup_wide_dda_axis_device(
-      walk_origin.z,
-      direction.z,
-      state.min_bound.z,
-      state.cell_size.z,
-      state.cell_z,
-      state.step_z,
-      state.next_z,
-      state.delta_z);
-  return state;
-}
-
-__device__ bool next_macro_dda_cell_device(MacroDdaStateDevice& state, MacroDdaCellDevice& cell) noexcept {
-  if (!state.valid || state.current_s > state.max_s + kEpsilon || state.cell_x < 0 ||
-      state.cell_x >= state.resolution || state.cell_y < 0 || state.cell_y >= state.resolution ||
-      state.cell_z < 0 || state.cell_z >= state.resolution) {
-    return false;
-  }
-
-  const float next_s = fminf(fminf(state.next_x, state.next_y), fminf(state.next_z, state.max_s));
-  cell.x = state.cell_x;
-  cell.y = state.cell_y;
-  cell.z = state.cell_z;
-  cell.t_near = state.base_t + state.current_s;
-  cell.t_far = state.base_t + next_s;
-
-  if (next_s >= state.max_s - kEpsilon) {
-    state.valid = false;
-    return true;
-  }
-
-  state.current_s = next_s;
-  if (state.next_x <= next_s + kEpsilon) {
-    state.cell_x += state.step_x;
-    state.next_x += state.delta_x;
-  }
-  if (state.next_y <= next_s + kEpsilon) {
-    state.cell_y += state.step_y;
-    state.next_y += state.delta_y;
-  }
-  if (state.next_z <= next_s + kEpsilon) {
-    state.cell_z += state.step_z;
-    state.next_z += state.delta_z;
-  }
-  return true;
 }
 
 __device__ bool macro_occupied_device(const CoarseOccupancyDeviceView& occupancy, int x, int y, int z) noexcept {
@@ -856,9 +710,20 @@ __device__ HitCandidateDevice raycast_single_coarse_octree_device(
     return best;
   }
 
-  MacroDdaStateDevice dda = make_macro_dda_state_device(occupancy, origin, normalized_direction, root_t_near, root_t_far);
-  MacroDdaCellDevice cell;
-  while (next_macro_dda_cell_device(dda, cell)) {
+  // The grid walk covers positive spans, while a first hit may touch the root at a point.
+  if (root_t_far == fmaxf(root_t_near, 0.0f)) {
+    return raycast_single_device(
+        nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, root_bounds, origin, direction,
+        return_payload_indices, 0.0f, CUDART_INF_F, stats);
+  }
+
+  GridDdaStateDevice dda = make_grid_dda_state_device(
+      {occupancy.min_bound, occupancy.max_bound},
+      origin, normalized_direction, root_t_near, root_t_far, occupancy.resolution, false);
+  glm::ivec3 cell;
+  float cell_near;
+  float cell_far;
+  while (next_grid_dda_cell_device(dda, cell, cell_near, cell_far)) {
     add_stat_device(stats != nullptr ? &stats->macro_cells_tested : nullptr);
     if (!macro_occupied_device(occupancy, cell.x, cell.y, cell.z)) {
       add_stat_device(stats != nullptr ? &stats->macro_cells_skipped : nullptr);
@@ -876,8 +741,8 @@ __device__ HitCandidateDevice raycast_single_coarse_octree_device(
         origin,
         direction,
         return_payload_indices,
-        cell.t_near,
-        cell.t_far,
+        cell_near,
+        cell_far,
         stats);
     if (best.hit) {
       return best;
@@ -914,9 +779,20 @@ __device__ HitCandidateDevice raycast_single_coarse_wide_device(
     return best;
   }
 
-  MacroDdaStateDevice dda = make_macro_dda_state_device(occupancy, origin, normalized_direction, root_t_near, root_t_far);
-  MacroDdaCellDevice cell;
-  while (next_macro_dda_cell_device(dda, cell)) {
+  // The grid walk covers positive spans, while a first hit may touch the root at a point.
+  if (root_t_far == fmaxf(root_t_near, 0.0f)) {
+    return raycast_single_wide_device(
+        nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, root_bounds, origin, direction,
+        return_payload_indices, 0.0f, CUDART_INF_F, stats);
+  }
+
+  GridDdaStateDevice dda = make_grid_dda_state_device(
+      {occupancy.min_bound, occupancy.max_bound},
+      origin, normalized_direction, root_t_near, root_t_far, occupancy.resolution, false);
+  glm::ivec3 cell;
+  float cell_near;
+  float cell_far;
+  while (next_grid_dda_cell_device(dda, cell, cell_near, cell_far)) {
     add_stat_device(stats != nullptr ? &stats->macro_cells_tested : nullptr);
     if (!macro_occupied_device(occupancy, cell.x, cell.y, cell.z)) {
       add_stat_device(stats != nullptr ? &stats->macro_cells_skipped : nullptr);
@@ -934,8 +810,8 @@ __device__ HitCandidateDevice raycast_single_coarse_wide_device(
         origin,
         direction,
         return_payload_indices,
-        cell.t_near,
-        cell.t_far,
+        cell_near,
+        cell_far,
         stats);
     if (best.hit) {
       return best;
