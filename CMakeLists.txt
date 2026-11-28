@@ -218,3 +218,8 @@ if(BUILD_TESTING AND SVO_BUILD_TESTS)
     add_test(NAME svo_voxel_regularization_cuda_test COMMAND svo_voxel_regularization_cuda_test)
   endif()
 endif()
+
+set(SVO_NANOVDB_INCLUDE_DIR "" CACHE PATH "Directory containing headers for the optional NanoVDB experiment")
+if(SVO_NANOVDB_INCLUDE_DIR)
+  add_subdirectory(experiments/nanovdb-view)
+endif()

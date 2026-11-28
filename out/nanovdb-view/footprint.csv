@@ -1,0 +1,4 @@
+scene,leaves,grids,active_indices,native_resident_bytes,native_v1_topology_bytes,nanovdb_grid_bytes,nanovdb_mapping_bytes,nanovdb_device_bytes
+clustered,40960,1,40960,212232,1031520,549792,327688,877504
+dispersed,40960,1,40960,1016088,1835376,2785536,327688,3113248
+lego,1280638,6,1280638,6586616,32199464,2335360,10245152,12580656

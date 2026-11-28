@@ -1,0 +1,31 @@
+find_package(Threads REQUIRED)
+if(NOT EXISTS "${SVO_NANOVDB_INCLUDE_DIR}/nanovdb/tools/CreateNanoGrid.h")
+  message(FATAL_ERROR "SVO_NANOVDB_INCLUDE_DIR must point to the nanovdb/ directory of OpenVDB v12.1.1")
+endif()
+
+add_library(svo_nanovdb_view STATIC NanoVdbView.cpp)
+target_include_directories(svo_nanovdb_view PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(svo_nanovdb_view SYSTEM PRIVATE "${SVO_NANOVDB_INCLUDE_DIR}")
+target_link_libraries(svo_nanovdb_view PUBLIC svo::core PRIVATE Threads::Threads)
+
+if(SVO_ENABLE_CUDA)
+  target_sources(svo_nanovdb_view PRIVATE NanoVdbView.cu)
+  target_compile_options(svo_nanovdb_view PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;--extended-lambda>)
+endif()
+
+if(BUILD_TESTING AND SVO_BUILD_TESTS)
+  add_executable(svo_nanovdb_view_test test.cpp)
+  target_link_libraries(svo_nanovdb_view_test PRIVATE svo_nanovdb_view)
+  add_test(NAME svo_nanovdb_view_test COMMAND svo_nanovdb_view_test)
+  if(SVO_ENABLE_CUDA)
+    add_test(NAME svo_nanovdb_view_cuda_test COMMAND svo_nanovdb_view_test --cuda)
+  endif()
+endif()
+
+add_executable(svo_nanovdb_view_benchmark benchmark.cpp)
+target_link_libraries(svo_nanovdb_view_benchmark PRIVATE svo_nanovdb_view)
+if(SVO_ENABLE_CUDA)
+  target_sources(svo_nanovdb_view_benchmark PRIVATE benchmark_cuda.cu)
+  target_include_directories(svo_nanovdb_view_benchmark PRIVATE "${PROJECT_SOURCE_DIR}/benchmarks/cpp")
+endif()
