@@ -73,6 +73,28 @@ void render_volume_cuda(
     const RenderOptions& options = {},
     CudaStreamHandle stream = nullptr);
 
+// Experimental Octree8 forward renderer. Supply options.coarse_occupancy
+// built from the same tree, with device storage valid until stream completion.
+// Uses direct rendering when the grid or ray cannot reliably clip traversal.
+void render_volume_macro_spans_cuda(
+    const NodeDescriptor* nodes,
+    std::size_t num_nodes,
+    const std::uint32_t* leaf_payload_indices,
+    std::size_t num_leaves,
+    int max_depth,
+    const RootBounds& root_bounds,
+    const glm::vec3* origins,
+    const glm::vec3* directions,
+    const float* sigma,
+    const float* color,
+    glm::vec3* rgb,
+    float* depth,
+    float* opacity,
+    std::size_t count,
+    std::size_t payload_rows,
+    const RenderOptions& options,
+    CudaStreamHandle stream = nullptr);
+
 void render_volume_wide_cuda(
     const WideNodeDescriptor* nodes,
     std::size_t num_nodes,

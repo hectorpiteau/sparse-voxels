@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -142,13 +143,16 @@ void compare_wide_cuda_to_cpu(
   }
 }
 
-void compare_coarse_cuda_to_direct(
+svo::RenderBatch compare_coarse_cuda_to_direct(
     const svo::Octree& octree,
     const std::vector<glm::vec3>& origins,
     const std::vector<glm::vec3>& directions,
     const std::vector<float>& sigma,
     const std::vector<float>& color,
-    int resolution = 16) {
+    int resolution = 16,
+    const svo::RenderOptions& options = {},
+    svo::TraversalStats* observed = nullptr,
+    bool macro_spans = false) {
   auto device_payload_indices =
       svo::DeviceBuffer<std::uint32_t>::from_host(octree.leaf_payload_indices(), svo::Device::CUDA);
   auto device_origins = svo::DeviceBuffer<glm::vec3>::from_host(origins, svo::Device::CUDA);
@@ -164,7 +168,12 @@ void compare_coarse_cuda_to_direct(
   const svo::CoarseOccupancyGrid coarse_grid = svo::CoarseOccupancyGrid::from_octree(octree, resolution);
   svo::DeviceCoarseOccupancyGrid device_coarse(coarse_grid);
   const svo::CoarseOccupancyDeviceView coarse_view = device_coarse.view();
-  svo::RenderOptions coarse_options;
+  svo::DeviceBuffer<svo::TraversalStats> stats;
+  if (observed != nullptr) {
+    stats = svo::DeviceBuffer<svo::TraversalStats>::from_host({{}}, svo::Device::CUDA);
+  }
+  svo::RenderOptions coarse_options = options;
+  coarse_options.stats = stats.data();
   coarse_options.coarse_occupancy = &coarse_view;
 
   if (octree.branching() == svo::BranchingMode::Wide4) {
@@ -184,7 +193,8 @@ void compare_coarse_cuda_to_direct(
         direct_depth.data(),
         direct_opacity.data(),
         origins.size(),
-        sigma.size());
+        sigma.size(),
+        options);
     svo::render_volume_wide_cuda(
         device_nodes.data(),
         device_nodes.size(),
@@ -219,8 +229,10 @@ void compare_coarse_cuda_to_direct(
         direct_depth.data(),
         direct_opacity.data(),
         origins.size(),
-        sigma.size());
-    svo::render_volume_cuda(
+        sigma.size(),
+        options);
+    const auto coarse_render = macro_spans ? svo::render_volume_macro_spans_cuda : svo::render_volume_cuda;
+    coarse_render(
         device_nodes.data(),
         device_nodes.size(),
         device_payload_indices.data(),
@@ -236,7 +248,8 @@ void compare_coarse_cuda_to_direct(
         coarse_opacity.data(),
         origins.size(),
         sigma.size(),
-        coarse_options);
+        coarse_options,
+        nullptr);
   }
 
   const std::vector<glm::vec3> direct_rgb_host = direct_rgb.to_host();
@@ -254,6 +267,10 @@ void compare_coarse_cuda_to_direct(
     }
     require_close(coarse_opacity_host[index], direct_opacity_host[index], 3.0e-5f, "coarse render opacity should match direct");
   }
+  if (observed != nullptr) {
+    *observed = stats.to_host()[0];
+  }
+  return {coarse_rgb_host, coarse_depth_host, coarse_opacity_host};
 }
 
 svo::RenderBatch compare_intervals_to_direct(
@@ -716,6 +733,92 @@ void test_coarse_accelerated_render_matches_direct() {
     color[index * 3u + 2u] = static_cast<float>((index % 3u) == 2u);
   }
   compare_coarse_cuda_to_direct(wide4, origins, directions, sigma, color);
+}
+
+void test_macro_span_compositing() {
+  svo::BuildOptions build;
+  build.max_depth = 6;
+  build.root_bounds = {glm::vec3{2.0f, -3.0f, 4.0f}, glm::vec3{4.0f, -1.0f, 6.0f}};
+  const auto single = svo::Octree::from_leaf_specs_cpu({{{0, 0, 0}, 2, 0}}, build);
+  const auto two = svo::Octree::from_leaf_specs_cpu(
+      {{{0, 0, 0}, 2, 0}, {{48, 0, 0}, 2, 1}, {{24, 2, 6}, 6, 1}}, build);
+  const auto tied = svo::Octree::from_leaf_specs_cpu(
+      {{{0, 0, 0}, 2, 0}, {{0, 16, 0}, 2, 1}, {{48, 0, 0}, 2, 1}}, build);
+  const glm::vec3 origin{1.0f, -2.8f, 4.2f};
+  const glm::vec3 forward{3.0f, 0.0f, 0.0f};
+  const std::vector<float> colors{0.9f, 0.1f, 0.2f, 0.1f, 0.4f, 0.8f};
+  svo::RenderOptions render;
+  render.background_color = {0.1f, 0.2f, 0.3f};
+  for (const int resolution : {16, 32, 64}) {
+    render.near_plane = 1.08f;
+    render.far_plane = 1.42f;
+    svo::TraversalStats stats;
+    const auto clipped = compare_coarse_cuda_to_direct(
+        single, {origin}, {forward}, {6.0f, 0.0f}, colors, resolution, render, &stats, true);
+    require_close(clipped.depth[0], 1.25f, 2.0e-6f, "a macro-spanning leaf must use its full clipped midpoint");
+    require_close(clipped.opacity[0], 1.0f - std::exp(-6.0f * 0.34f), 2.0e-6f, "clipped leaf opacity");
+    require(stats.leaf_segments == 1, "a macro-spanning leaf must be composited once");
+
+    render.near_plane = 0.0f;
+    render.far_plane = 10.0f;
+    const auto hits = compare_coarse_cuda_to_direct(
+        two, {origin}, {forward}, {1.0f, 2.0f}, colors, resolution, render, &stats, true);
+    require(stats.leaf_segments == 2, "both disconnected spans must contribute");
+    const float first = 1.0f - std::exp(-0.5f);
+    const float second = std::exp(-0.5f) * (1.0f - std::exp(-1.0f));
+    require_close(hits.depth[0], (first * 1.25f + second * 2.75f) / (first + second), 2.0e-6f,
+                  "depth must carry transmittance across the gap");
+    require(stats.macro_cells_skipped > 0 && stats.macro_tree_entries == 2,
+            "the compositor must visit the gap between occupied spans");
+    const auto clipped_nodes = stats.nodes_visited;
+    compare_coarse_cuda_to_direct(two, {origin}, {forward}, {1.0f, 2.0f}, colors, resolution, render, &stats);
+    require(clipped_nodes < stats.nodes_visited, "span clipping must prune the off-ray branch in the gap");
+
+    render.early_stop_transmittance = 0.2f;
+    const auto stopped = compare_coarse_cuda_to_direct(
+        two, {origin}, {forward}, {12.0f, 9.0f}, colors, resolution, render, &stats, true);
+    require(stats.early_terminations == 1 && stats.leaf_segments == 1, "terminate after the full first leaf");
+    require_close(stopped.depth[0], 1.25f, 2.0e-6f, "early stop must keep the first leaf midpoint");
+    render.early_stop_transmittance = 1.0e-4f;
+
+    const float inf = std::numeric_limits<float>::infinity();
+    const auto boundary = compare_coarse_cuda_to_direct(
+        tied,
+        {{1.0f, -2.5f, 4.2f}, {1.0f, -4.0f, 3.0f}, {5.0f, -2.8f, 4.2f},
+         {2.2f, -2.8f, 4.2f}, {1.0f, -1.2f, 4.2f}, {inf, 0.0f, 0.0f}, origin, origin},
+        {forward, {1, 1, 1}, {-2, 0, 0}, forward, forward, forward, {0, 0, 0}, {inf, 0, 0}},
+        {3.0f, 4.0f}, colors, resolution, render, nullptr, true);
+    require_close(boundary.opacity[0], 1.0f - std::exp(-5.5f), 2.0e-6f, "closed stationary slabs must both contribute");
+    for (std::size_t i = 0; i < 4; ++i) {
+      require(std::isfinite(boundary.depth[i]), "boundary, reverse and inside rays must hit");
+    }
+    for (std::size_t i = 4; i < boundary.depth.size(); ++i) {
+      require(boundary.depth[i] == inf && boundary.opacity[i] == 0.0f, "invalid and missed rays must retain miss values");
+      require_vec_close(boundary.rgb[i], render.background_color, 0.0f, "miss background");
+    }
+  }
+
+  // A translated root whose recursive splits cannot be certified against the
+  // flat grid must retain direct results, including on faces.
+  build.root_bounds[0].x += 0.1f;
+  build.root_bounds[1].x += 0.1f;
+  const auto unaligned = svo::Octree::from_leaf_specs_cpu({{{0, 0, 0}, 2, 0}}, build);
+  svo::TraversalStats stats;
+  const auto fallback = compare_coarse_cuda_to_direct(
+      unaligned, {origin}, {forward}, {6.0f, 0.0f}, colors, 32, render, &stats, true);
+  require(stats.macro_cells_tested == 0 && stats.leaf_segments == 1, "unaligned bounds should use direct");
+  require_close(fallback.depth[0], 1.35f, 2.0e-6f, "unaligned fallback midpoint");
+
+  build.root_bounds = svo::default_root_bounds();
+  std::vector<glm::ivec3> alternating;
+  for (int x = 0; x < 64; x += 2) {
+    alternating.emplace_back(x, 0, 0);
+  }
+  const auto overflow = svo::Octree::from_voxels_cpu(alternating, std::vector<std::uint32_t>(32, 0u), build);
+  compare_coarse_cuda_to_direct(
+      overflow, {{-1, 0.008f, 0.008f}}, {forward}, {2.0f, 0.0f}, colors, 64, render, &stats, true);
+  require(stats.macro_cells_tested > 0 && stats.macro_tree_entries == 0 && stats.leaf_segments == 32,
+          "ray with too many spans should restart through direct");
 }
 
 void test_cuda_matches_cpu_for_sparse_tree_and_clipping() {
@@ -1187,6 +1290,7 @@ int main() {
   test_cuda_matches_cpu_for_dense_tree();
   test_wide_cuda_matches_cpu();
   test_coarse_accelerated_render_matches_direct();
+  test_macro_span_compositing();
   test_cuda_matches_cpu_for_sparse_tree_and_clipping();
   test_interval_forward_matches_direct_octree8();
   test_interval_forward_matches_direct_wide4();

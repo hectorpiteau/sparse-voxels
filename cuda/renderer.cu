@@ -1,5 +1,7 @@
 #include <svo/Renderer.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -9,6 +11,7 @@
 #include <cub/cub.cuh>
 #include <math_constants.h>
 
+#include <svo/CoarseOccupancy.hpp>
 #include <svo/Error.hpp>
 
 #include "GridDda.cuh"
@@ -263,6 +266,147 @@ __device__ void composite_leaf_device(
   accum.transmittance *= 1.0f - alpha;
 }
 
+constexpr int kMaxMacroSpans = 16;
+
+struct MacroSpansDevice {
+  float starts[kMaxMacroSpans];
+  float ends[kMaxMacroSpans];
+  int count = 0;
+  int min_depth_remaining = 0;
+
+  __device__ bool overlaps(float t_near, float t_far) const noexcept {
+    if (t_far <= starts[0] || t_near >= ends[count - 1]) {
+      return false;
+    }
+    // Find the first span whose end exceeds the candidate's entry.
+    int first = 0;
+    int last = count - 1;
+    while (first < last) {
+      const int middle = first + (last - first) / 2;
+      if (ends[middle] <= t_near) {
+        first = middle + 1;
+      } else {
+        last = middle;
+      }
+    }
+    return starts[first] < t_far;
+  }
+};
+
+template <bool ClipToSpans>
+__device__ __forceinline__ void composite_octree8_device(
+    const NodeDescriptor* nodes,
+    std::size_t num_nodes,
+    const std::uint32_t* leaf_payload_indices,
+    std::size_t num_leaves,
+    int max_depth,
+    const AabbDevice& root_bounds,
+    const glm::vec3& origin,
+    const glm::vec3& direction,
+    const float* sigma,
+    const float* color,
+    std::size_t payload_rows,
+    float near_plane,
+    float far_plane,
+    float root_t_near,
+    float root_t_far,
+    float early_stop_transmittance,
+    TraversalStats* stats,
+    AccumulatorDevice& accum,
+    const MacroSpansDevice& spans = {}) noexcept {
+  StackEntryDevice stack[kMaxStackEntries];
+  int stack_size = 0;
+  stack[stack_size++] = StackEntryDevice{false, 0u, -1, max_depth, root_bounds, root_t_near, root_t_far};
+  add_stat_device(stats != nullptr ? &stats->stack_pushes : nullptr);
+  max_stat_device(stats != nullptr ? &stats->max_stack_depth : nullptr, static_cast<std::uint64_t>(stack_size));
+
+  while (stack_size > 0 && accum.transmittance > early_stop_transmittance) {
+    const StackEntryDevice entry = stack[--stack_size];
+    if (entry.leaf) {
+      composite_leaf_device(
+          leaf_payload_indices,
+          num_leaves,
+          sigma,
+          color,
+          payload_rows,
+          entry,
+          near_plane,
+          far_plane,
+          early_stop_transmittance,
+          stats,
+          accum);
+      continue;
+    }
+    if (entry.node_index >= num_nodes || entry.depth_remaining <= 0) {
+      continue;
+    }
+    add_stat_device(stats != nullptr ? &stats->nodes_visited : nullptr);
+    add_stat_device(stats != nullptr ? &stats->stack_pops : nullptr);
+
+    const NodeDescriptor descriptor = nodes[entry.node_index];
+    const std::uint8_t child_mask = descriptor.child_mask();
+    const std::uint8_t leaf_mask = descriptor.leaf_mask();
+    const std::uint8_t internal_mask = descriptor.internal_child_mask();
+    StackEntryDevice candidates[8];
+    int candidate_count = 0;
+
+    for (int child_index = 0; child_index < 8; ++child_index) {
+      const std::uint8_t child_bit = static_cast<std::uint8_t>(1u << child_index);
+      if ((child_mask & child_bit) == 0u) {
+        continue;
+      }
+      add_stat_device(stats != nullptr ? &stats->child_candidates_tested : nullptr);
+
+      const AabbDevice child = child_bounds_device(entry.bounds, child_index);
+      float t_near = 0.0f;
+      float t_far = 0.0f;
+      if (!intersect_aabb_device(child, origin, direction, t_near, t_far) ||
+          !segment_overlaps_device(t_near, t_far, near_plane, far_plane)) {
+        continue;
+      }
+
+      StackEntryDevice candidate;
+      candidate.leaf = (leaf_mask & child_bit) != 0u;
+      candidate.bounds = child;
+      candidate.t_near = t_near;
+      candidate.t_far = t_far;
+      if (candidate.leaf) {
+        candidate.leaf_id = static_cast<std::int32_t>(
+            static_cast<std::size_t>(descriptor.payload_base()) +
+            static_cast<std::size_t>(prefix_rank_device(leaf_mask, child_index)));
+      } else {
+        candidate.node_index = static_cast<std::size_t>(descriptor.child_base()) +
+            static_cast<std::size_t>(prefix_rank_device(internal_mask, child_index));
+        candidate.depth_remaining = entry.depth_remaining - 1;
+      }
+      candidates[candidate_count++] = candidate;
+    }
+
+    sort_candidates_device(candidates, candidate_count, near_plane);
+    for (int index = candidate_count - 1; index >= 0; --index) {
+      if constexpr (ClipToSpans) {
+        // Keep direct's candidate ordering, including its near-plane ties.
+        // Below macro depth there is no additional occupancy information.
+        const auto& candidate = candidates[index];
+        if (entry.depth_remaining > spans.min_depth_remaining &&
+            !spans.overlaps(candidate.t_near, candidate.t_far)) {
+          continue;
+        }
+      }
+      if (stack_size >= kMaxStackEntries) {
+        stack_size = 0;
+        break;
+      }
+      stack[stack_size++] = candidates[index];
+      add_stat_device(stats != nullptr ? &stats->stack_pushes : nullptr);
+      max_stat_device(stats != nullptr ? &stats->max_stack_depth : nullptr, static_cast<std::uint64_t>(stack_size));
+    }
+  }
+  if (accum.transmittance <= early_stop_transmittance) {
+    add_stat_device(stats != nullptr ? &stats->early_terminations : nullptr);
+  }
+}
+
 __device__ void render_single_device(
     const NodeDescriptor* nodes,
     std::size_t num_nodes,
@@ -312,88 +456,10 @@ __device__ void render_single_device(
               stats,
               accum);
         } else {
-          StackEntryDevice stack[kMaxStackEntries];
-          int stack_size = 0;
-          stack[stack_size++] = StackEntryDevice{false, 0u, -1, max_depth, root_bounds, root_t_near, root_t_far};
-          add_stat_device(stats != nullptr ? &stats->stack_pushes : nullptr);
-          max_stat_device(stats != nullptr ? &stats->max_stack_depth : nullptr, static_cast<std::uint64_t>(stack_size));
-
-          while (stack_size > 0 && accum.transmittance > early_stop_transmittance) {
-            const StackEntryDevice entry = stack[--stack_size];
-            if (entry.leaf) {
-              composite_leaf_device(
-                  leaf_payload_indices,
-                  num_leaves,
-                  sigma,
-                  color,
-                  payload_rows,
-                  entry,
-                  near_plane,
-                  far_plane,
-                  early_stop_transmittance,
-                  stats,
-                  accum);
-              continue;
-            }
-            if (entry.node_index >= num_nodes || entry.depth_remaining <= 0) {
-              continue;
-            }
-            add_stat_device(stats != nullptr ? &stats->nodes_visited : nullptr);
-            add_stat_device(stats != nullptr ? &stats->stack_pops : nullptr);
-
-            const NodeDescriptor descriptor = nodes[entry.node_index];
-            const std::uint8_t child_mask = descriptor.child_mask();
-            const std::uint8_t leaf_mask = descriptor.leaf_mask();
-            const std::uint8_t internal_mask = descriptor.internal_child_mask();
-            StackEntryDevice candidates[8];
-            int candidate_count = 0;
-
-            for (int child_index = 0; child_index < 8; ++child_index) {
-              const std::uint8_t child_bit = static_cast<std::uint8_t>(1u << child_index);
-              if ((child_mask & child_bit) == 0u) {
-                continue;
-              }
-              add_stat_device(stats != nullptr ? &stats->child_candidates_tested : nullptr);
-
-              const AabbDevice child = child_bounds_device(entry.bounds, child_index);
-              float t_near = 0.0f;
-              float t_far = 0.0f;
-              if (!intersect_aabb_device(child, origin, normalized_direction, t_near, t_far) ||
-                  !segment_overlaps_device(t_near, t_far, near_plane, far_plane)) {
-                continue;
-              }
-
-              StackEntryDevice candidate;
-              candidate.leaf = (leaf_mask & child_bit) != 0u;
-              candidate.bounds = child;
-              candidate.t_near = t_near;
-              candidate.t_far = t_far;
-              if (candidate.leaf) {
-                candidate.leaf_id = static_cast<std::int32_t>(
-                    static_cast<std::size_t>(descriptor.payload_base()) +
-                    static_cast<std::size_t>(prefix_rank_device(leaf_mask, child_index)));
-              } else {
-                candidate.node_index = static_cast<std::size_t>(descriptor.child_base()) +
-                    static_cast<std::size_t>(prefix_rank_device(internal_mask, child_index));
-                candidate.depth_remaining = entry.depth_remaining - 1;
-              }
-              candidates[candidate_count++] = candidate;
-            }
-
-            sort_candidates_device(candidates, candidate_count, near_plane);
-            for (int index = candidate_count - 1; index >= 0; --index) {
-              if (stack_size >= kMaxStackEntries) {
-                stack_size = 0;
-                break;
-              }
-              stack[stack_size++] = candidates[index];
-              add_stat_device(stats != nullptr ? &stats->stack_pushes : nullptr);
-              max_stat_device(stats != nullptr ? &stats->max_stack_depth : nullptr, static_cast<std::uint64_t>(stack_size));
-            }
-          }
-          if (accum.transmittance <= early_stop_transmittance) {
-            add_stat_device(stats != nullptr ? &stats->early_terminations : nullptr);
-          }
+          composite_octree8_device<false>(
+              nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, root_bounds,
+              origin, normalized_direction, sigma, color, payload_rows, near_plane, far_plane,
+              root_t_near, root_t_far, early_stop_transmittance, stats, accum);
         }
       }
     }
@@ -861,6 +927,128 @@ __device__ bool collect_render_intervals_wide_device(
     }
   }
 
+  return true;
+}
+
+// A closed Octree8 slab can contribute from both sides of a stationary
+// macro plane. Also check the moving start cell against the exact crossing
+// times, since reconstructing its coordinates from the ray can round.
+__device__ bool macro_span_start_is_valid_device(const GridDdaStateDevice& dda) noexcept {
+  const detail::GridDdaAxisDevice axes[]{dda.x, dda.y, dda.z};
+  for (int axis = 0; axis < 3; ++axis) {
+    const auto state = axes[axis];
+    if (state.step == 0) {
+      const float local = (dda.origin[axis] - dda.bounds.min[axis]) / dda.cell_size[axis];
+      const float plane = roundf(local);
+      if (plane > 0.0f && plane < dda.resolution &&
+          dda.origin[axis] == fmaf(dda.cell_size[axis], plane, dda.bounds.min[axis])) {
+        return false;
+      }
+      continue;
+    }
+    const int previous_cell = state.cell - state.step;
+    if (previous_cell >= 0 && previous_cell < dda.resolution) {
+      const float previous_t = detail::next_grid_crossing_device(
+          dda.origin[axis], dda.walk_direction[axis], dda.bounds.min[axis], dda.cell_size[axis],
+          dda.resolution, previous_cell, state.step);
+      if (previous_t > dda.current_t) {
+        return false;
+      }
+    }
+    if (state.next_t < dda.current_t) {
+      return false;
+    }
+  }
+  return true;
+}
+
+__device__ bool collect_macro_spans_device(
+    GridDdaStateDevice& dda,
+    const CoarseOccupancyDeviceView& occupancy,
+    TraversalStats* stats,
+    MacroSpansDevice& spans) noexcept {
+  if (!macro_span_start_is_valid_device(dda)) {
+    return false;
+  }
+
+  glm::ivec3 cell;
+  float cell_near;
+  float cell_far;
+  while (next_grid_dda_cell_device(dda, cell, cell_near, cell_far)) {
+    if (cell_near == cell_far) {
+      continue;
+    }
+    add_stat_device(stats != nullptr ? &stats->macro_cells_tested : nullptr);
+    if (!macro_occupied_device(occupancy, cell.x, cell.y, cell.z)) {
+      add_stat_device(stats != nullptr ? &stats->macro_cells_skipped : nullptr);
+      continue;
+    }
+    add_stat_device(stats != nullptr ? &stats->macro_cells_occupied : nullptr);
+    if (spans.count == 0 || spans.ends[spans.count - 1] < cell_near) {
+      if (spans.count == kMaxMacroSpans) {
+        return false;
+      }
+      spans.starts[spans.count++] = cell_near;
+    }
+    spans.ends[spans.count - 1] = cell_far;
+  }
+  return true;
+}
+
+__device__ bool try_render_single_macro_spans_device(
+    const NodeDescriptor* nodes,
+    std::size_t num_nodes,
+    const std::uint32_t* leaf_payload_indices,
+    std::size_t num_leaves,
+    int max_depth,
+    const AabbDevice& root_bounds,
+    const CoarseOccupancyDeviceView& occupancy,
+    const glm::vec3& origin,
+    const glm::vec3& direction,
+    const float* sigma,
+    const float* color,
+    std::size_t payload_rows,
+    float near_plane,
+    float far_plane,
+    glm::vec3 background_color,
+    float early_stop_transmittance,
+    TraversalStats* stats,
+    glm::vec3& rgb,
+    float& depth,
+    float& opacity) noexcept {
+  AccumulatorDevice accum;
+  bool valid_direction = false;
+  const glm::vec3 normalized_direction = normalize_or_zero_device(direction, valid_direction);
+  float root_t_near;
+  float root_t_far;
+  if (num_nodes > 0 && valid_direction && finite_vec3_device(origin) &&
+      intersect_aabb_device(root_bounds, origin, normalized_direction, root_t_near, root_t_far) &&
+      segment_overlaps_device(root_t_near, root_t_far, near_plane, far_plane)) {
+    const float clip_near = fmaxf(near_plane, root_t_near);
+    const float clip_far = fminf(far_plane, root_t_far);
+    if (!isfinite(clip_near) || !isfinite(clip_far)) {
+      return false;
+    }
+    GridDdaStateDevice dda = make_grid_dda_state_device(
+        root_bounds, origin, normalized_direction, clip_near, clip_far, occupancy.resolution, false);
+    MacroSpansDevice spans;
+    if (!collect_macro_spans_device(dda, occupancy, stats, spans)) {
+      return false;
+    }
+    if (spans.count > 0) {
+      const int macro_depth = __ffs(occupancy.resolution) - 1;
+      spans.min_depth_remaining = max_depth - macro_depth;
+      add_stat_device(stats != nullptr ? &stats->macro_tree_entries : nullptr, spans.count);
+      composite_octree8_device<true>(
+          nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, root_bounds,
+          origin, normalized_direction, sigma, color, payload_rows, near_plane, far_plane,
+          root_t_near, root_t_far,
+          early_stop_transmittance, stats, accum, spans);
+    }
+  }
+  rgb = accum.rgb + accum.transmittance * background_color;
+  opacity = accum.opacity;
+  depth = accum.opacity > 0.0f ? accum.depth / accum.opacity : CUDART_INF_F;
   return true;
 }
 
@@ -1446,6 +1634,7 @@ __global__ void render_volume_backward_kernel(
   }
 }
 
+template <bool MacroSpans>
 __global__ void render_volume_kernel(
     const NodeDescriptor* nodes,
     std::size_t num_nodes,
@@ -1475,7 +1664,14 @@ __global__ void render_volume_kernel(
     return;
   }
 
-  if (coarse_occupancy_enabled_device(coarse_occupancy)) {
+  if constexpr (MacroSpans) {
+    if (try_render_single_macro_spans_device(
+            nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, {min_bound, max_bound},
+            coarse_occupancy, origins[index], directions[index], sigma, color, payload_rows, near_plane, far_plane,
+            background_color, early_stop_transmittance, stats, rgb[index], depth[index], opacity[index])) {
+      return;
+    }
+  } else if (coarse_occupancy_enabled_device(coarse_occupancy)) {
     render_single_coarse_device(
         nodes,
         num_nodes,
@@ -1497,28 +1693,29 @@ __global__ void render_volume_kernel(
         rgb[index],
         depth[index],
         opacity[index]);
-  } else {
-    render_single_device(
-        nodes,
-        num_nodes,
-        leaf_payload_indices,
-        num_leaves,
-        max_depth,
-        AabbDevice{min_bound, max_bound},
-        origins[index],
-        directions[index],
-        sigma,
-        color,
-        payload_rows,
-        near_plane,
-        far_plane,
-        background_color,
-        early_stop_transmittance,
-        stats,
-        rgb[index],
-        depth[index],
-        opacity[index]);
+    return;
   }
+
+  render_single_device(
+      nodes,
+      num_nodes,
+      leaf_payload_indices,
+      num_leaves,
+      max_depth,
+      AabbDevice{min_bound, max_bound},
+      origins[index],
+      directions[index],
+      sigma,
+      color,
+      payload_rows,
+      near_plane,
+      far_plane,
+      background_color,
+      early_stop_transmittance,
+      stats,
+      rgb[index],
+      depth[index],
+      opacity[index]);
 }
 
 __global__ void render_volume_wide_kernel(
@@ -2177,7 +2374,41 @@ void check_cuda_launch(cudaError_t result, const char* operation) {
 
 }  // namespace
 
-void render_volume_cuda(
+namespace {
+
+// Flat macro planes must coincide with the recursively halved tree planes.
+// Use a common exact dyadic lattice with room for midpoint sums and offsets.
+// The depth limit also keeps leaf edges away from the occupancy builder's
+// cell-edge rounding tolerance, except for exactly aligned edges.
+bool macro_span_grid_is_aligned(const RootBounds& bounds, int max_depth, int resolution) noexcept {
+  if (max_depth == 0 || max_depth > 18) {
+    return false;
+  }
+  const int depth = std::max(max_depth, resolution == 64 ? 6 : (resolution == 32 ? 5 : 4));
+  for (int axis = 0; axis < 3; ++axis) {
+    const double lo = bounds[0][axis];
+    const double hi = bounds[1][axis];
+    const double magnitude = std::max(std::abs(lo), std::abs(hi));
+    if (!(hi > lo) || !std::isfinite(magnitude) ||
+        magnitude > 0.5 * std::numeric_limits<float>::max()) {
+      return false;
+    }
+    const double finest_step = std::ldexp(hi - lo, -depth);
+    if (finest_step < std::numeric_limits<float>::min()) {
+      return false;
+    }
+    const double quantum = std::ldexp(1.0, std::ilogb(magnitude) - 22);
+    const double base_units = lo / quantum;
+    const double step_units = finest_step / quantum;
+    if (base_units != std::trunc(base_units) || step_units != std::trunc(step_units)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <bool MacroSpans>
+void launch_octree8_volume_cuda(
     const NodeDescriptor* nodes,
     std::size_t num_nodes,
     const std::uint32_t* leaf_payload_indices,
@@ -2211,6 +2442,20 @@ void render_volume_cuda(
     throw ValidationError("color cannot be null when payload_rows is non-zero");
   }
 
+  CoarseOccupancyDeviceView coarse_occupancy =
+      options.coarse_occupancy != nullptr ? *options.coarse_occupancy : CoarseOccupancyDeviceView{};
+  bool use_macro_spans = false;
+  if constexpr (MacroSpans) {
+    if (coarse_occupancy.words == nullptr || !is_valid_coarse_occupancy_resolution(coarse_occupancy.resolution) ||
+        coarse_occupancy.min_bound != root_bounds[0] || coarse_occupancy.max_bound != root_bounds[1]) {
+      throw ValidationError("macro spans require a coarse occupancy grid matching the octree");
+    }
+    use_macro_spans = macro_span_grid_is_aligned(root_bounds, max_depth, coarse_occupancy.resolution);
+    if (!use_macro_spans) {
+      coarse_occupancy = {};
+    }
+  }
+
   if (count == 0) {
     return;
   }
@@ -2219,10 +2464,8 @@ void render_volume_cuda(
   const int grid_size = static_cast<int>((count + static_cast<std::size_t>(kBlockSize) - 1u) /
       static_cast<std::size_t>(kBlockSize));
   cudaStream_t cuda_stream = reinterpret_cast<cudaStream_t>(stream);
-  const CoarseOccupancyDeviceView coarse_occupancy =
-      options.coarse_occupancy != nullptr ? *options.coarse_occupancy : CoarseOccupancyDeviceView{};
-
-  render_volume_kernel<<<grid_size, kBlockSize, 0, cuda_stream>>>(
+  const auto kernel = use_macro_spans ? render_volume_kernel<true> : render_volume_kernel<false>;
+  kernel<<<grid_size, kBlockSize, 0, cuda_stream>>>(
       nodes,
       num_nodes,
       leaf_payload_indices,
@@ -2247,6 +2490,54 @@ void render_volume_cuda(
       coarse_occupancy);
 
   check_cuda_launch(cudaGetLastError(), "render_volume_kernel launch");
+}
+
+}  // namespace
+
+void render_volume_cuda(
+    const NodeDescriptor* nodes,
+    std::size_t num_nodes,
+    const std::uint32_t* leaf_payload_indices,
+    std::size_t num_leaves,
+    int max_depth,
+    const RootBounds& root_bounds,
+    const glm::vec3* origins,
+    const glm::vec3* directions,
+    const float* sigma,
+    const float* color,
+    glm::vec3* rgb,
+    float* depth,
+    float* opacity,
+    std::size_t count,
+    std::size_t payload_rows,
+    const RenderOptions& options,
+    CudaStreamHandle stream) {
+  launch_octree8_volume_cuda<false>(
+      nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, root_bounds, origins, directions,
+      sigma, color, rgb, depth, opacity, count, payload_rows, options, stream);
+}
+
+void render_volume_macro_spans_cuda(
+    const NodeDescriptor* nodes,
+    std::size_t num_nodes,
+    const std::uint32_t* leaf_payload_indices,
+    std::size_t num_leaves,
+    int max_depth,
+    const RootBounds& root_bounds,
+    const glm::vec3* origins,
+    const glm::vec3* directions,
+    const float* sigma,
+    const float* color,
+    glm::vec3* rgb,
+    float* depth,
+    float* opacity,
+    std::size_t count,
+    std::size_t payload_rows,
+    const RenderOptions& options,
+    CudaStreamHandle stream) {
+  launch_octree8_volume_cuda<true>(
+      nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, root_bounds, origins, directions,
+      sigma, color, rgb, depth, opacity, count, payload_rows, options, stream);
 }
 
 void render_volume_wide_cuda(
