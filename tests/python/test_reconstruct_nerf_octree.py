@@ -82,3 +82,16 @@ def test_build_native_tv_adjacency_full_grid() -> None:
     assert adjacency.num_leaves == 8
     assert adjacency.num_edges == 12
     assert adjacency.memory_bytes == 12 * 13
+
+
+def test_reconstruction_split_policy_defaults_to_density(monkeypatch) -> None:
+    module = _load_example_module()
+    monkeypatch.setattr(sys, "argv", ["reconstruct_nerf_octree.py"])
+    args = module.parse_args()
+
+    assert args.split_policy == "density"
+    assert args.max_leaves is None
+    assert args.growth_policy == "ranked"
+    assert args.split_threshold == 0.5
+    assert args.prune_threshold == 0.01
+    assert args.merge_threshold == 0.02

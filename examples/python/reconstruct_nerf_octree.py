@@ -31,6 +31,7 @@ from typing import Any
 import numpy as np
 
 import svo
+from svo.refinement import render_with_residual_priority
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -765,6 +766,8 @@ def refine_training_state(
     min_depth: int,
     max_leaf_growth: float,
     growth_policy: str,
+    split_priority: Any | None = None,
+    max_leaves: int | None = None,
 ) -> tuple[Any, Any, Any, Any, dict[str, int]]:
     with torch.no_grad():
         sigma, color = render_payloads(torch, raw_sigma, raw_color)
@@ -777,7 +780,9 @@ def refine_training_state(
             merge_threshold=merge_threshold,
             min_depth=min_depth,
             leaf_scores=sigma.detach(),
+            split_priority=split_priority,
             max_leaf_growth=max_leaf_growth,
+            max_leaves=max_leaves,
             growth_policy=growth_policy,
         )
         # Convert constrained payload values back to unconstrained optimizer parameters.
@@ -822,6 +827,8 @@ def train(args: argparse.Namespace) -> None:
     print("dataset on cuda")
 
     tree = svo.Octree.full_grid(max_depth=args.max_depth, leaf_depth=args.leaf_depth, root_bounds=root_bounds)
+    if args.max_leaves is not None and tree.num_leaves > args.max_leaves:
+        raise ValueError("max-leaves must accommodate the initial grid")
     print(f"svo created with root_bounds={root_bounds.tolist()}")
 
     cuda_tree = tree.to("cuda")
@@ -844,11 +851,12 @@ def train(args: argparse.Namespace) -> None:
         f"every={args.refine_every} warmup={args.refine_warmup} "
         f"split={args.split_threshold:g} prune={args.prune_threshold:g} "
         f"merge={args.merge_threshold:g} max_leaf_growth={args.max_leaf_growth:g} "
-        f"growth_policy={args.growth_policy}"
+        f"growth_policy={args.growth_policy} split_policy={args.split_policy} max_leaves={args.max_leaves}"
     )
 
     for step in range(1, args.steps + 1):
         should_log = step == 1 or step % args.log_every == 0
+        should_refine = args.refine_every > 0 and step >= args.refine_warmup and step % args.refine_every == 0
         origins, directions, target = sample_training_rays(
             torch,
             dataset,
@@ -861,16 +869,20 @@ def train(args: argparse.Namespace) -> None:
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         render_start = time.perf_counter()
-        pred, _depth, _opacity = svo.render_volume(
-            cuda_tree,
-            origins,
-            directions,
-            sigma,
-            color,
-            background_color=(1.0, 1.0, 1.0),
-            early_stop_transmittance=args.early_stop_transmittance,
-            render_strategy=args.render_strategy,
-        )
+        split_priority = None
+        if should_refine and args.split_policy == "residual":
+            pred, split_priority = render_with_residual_priority(
+                cuda_tree, origins, directions, sigma, color, target,
+                background_color=(1.0, 1.0, 1.0),
+                early_stop_transmittance=args.early_stop_transmittance,
+            )
+        else:
+            pred, _depth, _opacity = svo.render_volume(
+                cuda_tree, origins, directions, sigma, color,
+                background_color=(1.0, 1.0, 1.0),
+                early_stop_transmittance=args.early_stop_transmittance,
+                render_strategy=args.render_strategy,
+            )
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         render_ms = (time.perf_counter() - render_start) * 1000.0
@@ -967,7 +979,7 @@ def train(args: argparse.Namespace) -> None:
             )
             write_png_rgb(args.output / f"step_{step:06d}.png", image_to_uint8(image))
 
-        if args.refine_every > 0 and step >= args.refine_warmup and step % args.refine_every == 0:
+        if should_refine:
             cuda_tree, raw_sigma, raw_color, optimizer, stats = refine_training_state(
                 torch,
                 cuda_tree,
@@ -980,6 +992,8 @@ def train(args: argparse.Namespace) -> None:
                 min_depth=args.min_depth,
                 max_leaf_growth=args.max_leaf_growth,
                 growth_policy=args.growth_policy,
+                split_priority=split_priority,
+                max_leaves=args.max_leaves,
             )
             print(
                 "refine "
@@ -1139,6 +1153,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--merge-threshold", type=float, default=0.02)
     parser.add_argument("--min-depth", type=int, default=1)
     parser.add_argument("--max-leaf-growth", type=float, default=2.0)
+    parser.add_argument("--max-leaves", type=int, help="Optional absolute cap on the initial and refined leaf counts.")
+    parser.add_argument(
+        "--split-policy",
+        choices=("density", "residual"),
+        default="density",
+        help="Rank eligible splits by density or by visibility-weighted RGB error on the refinement batch.",
+    )
     parser.add_argument(
         "--growth-policy",
         choices=("ranked", "error"),
@@ -1160,6 +1181,10 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.max_leaves is not None and args.max_leaves <= 0:
+        raise ValueError("max-leaves must be positive")
+    if args.split_policy == "residual" and (args.growth_policy != "ranked" or args.render_strategy != "intervals"):
+        raise ValueError("residual split policy requires ranked growth and interval rendering")
     if args.steps <= 0:
         raise ValueError("steps must be positive")
     if args.rays_per_step <= 0:

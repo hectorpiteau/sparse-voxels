@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from math import inf
 from typing import Any
 
@@ -129,7 +130,9 @@ class _RenderVolumeFunction:
         enable_empty_space_skipping: bool,
         render_strategy: str,
         coarse_occupancy: Any | None,
-    ) -> tuple[Any, Any, Any]:
+        *,
+        interval_observer: Callable[[Any, Any], Any] | None = None,
+    ) -> tuple[Any, ...]:
         import torch
 
         class _Function(torch.autograd.Function):
@@ -174,11 +177,15 @@ class _RenderVolumeFunction:
                 ctx.interval_buffer = interval_buffer if needs_payload_backward else None
                 if needs_payload_backward:
                     ctx.save_for_backward(origins_tensor, directions_tensor, sigma_tensor, color_tensor)
+                if interval_observer is not None:
+                    observation = interval_observer(rgb, interval_buffer)
+                    ctx.mark_non_differentiable(depth, observation)
+                    return rgb, depth, opacity, observation
                 ctx.mark_non_differentiable(depth)
                 return rgb, depth, opacity
 
             @staticmethod
-            def backward(ctx, grad_rgb, grad_depth, grad_opacity):
+            def backward(ctx, grad_rgb, grad_depth, grad_opacity, *_grad_observation):
                 del grad_depth
                 if not (ctx.needs_input_grad[2] or ctx.needs_input_grad[3]):
                     ctx.tree = None

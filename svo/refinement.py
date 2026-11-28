@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import inf
+from numbers import Integral
 from typing import Any
 
 import numpy as np
+
+from .rendering import _RenderVolumeFunction
 
 
 @dataclass(frozen=True)
@@ -35,7 +39,7 @@ def _validate_identity_payloads(tree: Any) -> np.ndarray:
     return payload_indices
 
 
-def _leaf_scores_cpu(tree: Any, sigma: Any, leaf_scores: Any | None) -> np.ndarray:
+def _leaf_scores_cpu(tree: Any, sigma: Any, leaf_scores: Any | None, name: str = "leaf_scores") -> np.ndarray:
     num_leaves = int(tree.num_leaves)
     if leaf_scores is not None:
         if _is_torch_tensor(leaf_scores):
@@ -49,10 +53,59 @@ def _leaf_scores_cpu(tree: Any, sigma: Any, leaf_scores: Any | None) -> np.ndarr
 
     values = np.asarray(values, dtype=np.float32).reshape(-1)
     if values.shape[0] != num_leaves:
-        raise ValueError("leaf_scores must have shape (num_leaves,)")
+        raise ValueError(f"{name} must have shape (num_leaves,)")
     if not np.all(np.isfinite(values)):
-        raise ValueError("leaf_scores must contain only finite values")
+        raise ValueError(f"{name} must contain only finite values")
     return values
+
+
+def render_with_residual_priority(
+    tree: Any,
+    origins: Any,
+    directions: Any,
+    sigma: Any,
+    color: Any,
+    target: Any,
+    *,
+    background_color: tuple[float, float, float],
+    early_stop_transmittance: float,
+) -> tuple[Any, Any]:
+    """Return differentiable RGB and detached per-leaf split priorities on CUDA.
+
+    Each leaf receives the sum of per-ray mean squared RGB errors weighted by
+    its segment blending weights (incoming transmittance times alpha). Misses
+    and segments skipped by early termination contribute zero. Identity payload
+    rows are required so that color adjoints index leaves unambiguously.
+    """
+    import torch
+
+    if not hasattr(tree, "_render_volume_intervals_torch"):
+        raise TypeError("residual split scoring requires a CUDA-owned octree")
+    _validate_identity_payloads(tree)
+    if not torch.is_tensor(target) or target.dtype != torch.float32 or target.device != origins.device:
+        raise TypeError("target must be a float32 Torch tensor on the ray device")
+    if target.shape != origins.shape:
+        raise ValueError("target must have the same shape as origins")
+    if sigma.shape != (tree.num_leaves,) or color.shape != (tree.num_leaves, 3):
+        raise ValueError("residual split scoring requires one sigma and RGB row per leaf")
+
+    def score_intervals(rgb: Any, intervals: Any) -> Any:
+        # d RGB[r, 0] / d color[l, 0] is the rendered blending weight.
+        # A nonnegative upstream signal avoids cancellation between rays.
+        residual = (rgb - target).square().mean(dim=-1)
+        grad_rgb = torch.zeros_like(rgb)
+        grad_rgb[..., 0] = residual
+        _grad_sigma, grad_color = tree._render_volume_backward_intervals_torch(
+            origins, directions, sigma, color, grad_rgb, torch.zeros_like(residual),
+            intervals, 0.0, inf, background_color, early_stop_transmittance, False, True,
+        )
+        return grad_color[..., 0].contiguous()
+
+    rgb, _depth, _opacity, priority = _RenderVolumeFunction.apply(
+        tree, origins, directions, sigma, color, 0.0, inf, background_color,
+        early_stop_transmittance, True, "intervals", None, interval_observer=score_intervals,
+    )
+    return rgb, priority
 
 
 def _child_coord(coord: np.ndarray, child_size: int, child_index: int) -> np.ndarray:
@@ -69,6 +122,7 @@ def _child_coord(coord: np.ndarray, child_size: int, child_index: int) -> np.nda
 def _build_refined_specs(
     tree: Any,
     scores: np.ndarray,
+    split_priority: np.ndarray,
     *,
     split_threshold: float,
     prune_threshold: float,
@@ -76,6 +130,7 @@ def _build_refined_specs(
     min_depth: int,
     max_depth: int,
     max_leaf_growth: float,
+    max_leaves: int | None,
     growth_policy: str,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[int, list[int]], dict[str, int]]:
     coord_min, depths, _payload_indices = tree.leaf_specs
@@ -95,9 +150,15 @@ def _build_refined_specs(
         raise ValueError("merge_threshold must be finite when provided")
     if max_leaf_growth <= 0.0 or not np.isfinite(max_leaf_growth):
         raise ValueError("max_leaf_growth must be finite and positive")
+    if max_leaves is not None and (
+        isinstance(max_leaves, bool) or not isinstance(max_leaves, Integral) or max_leaves <= 0
+    ):
+        raise ValueError("max_leaves must be a positive integer")
     if growth_policy not in {"error", "ranked"}:
         raise ValueError("growth_policy must be 'error' or 'ranked'")
 
+    growth_limit = int(np.ceil(old_count * max_leaf_growth))
+    leaf_limit = growth_limit if max_leaves is None else min(growth_limit, max_leaves)
     split_candidates = (scores >= float(split_threshold)) & (depths < max_depth)
     prune = (scores <= float(prune_threshold)) & (depths >= min_depth) & ~split_candidates
     split = split_candidates.copy()
@@ -105,12 +166,11 @@ def _build_refined_specs(
     deferred_split_count = 0
 
     if growth_policy == "ranked" and split_candidate_count > 0:
-        max_new_count = int(np.ceil(old_count * float(max_leaf_growth)))
         retained_without_splits = old_count - int(np.count_nonzero(prune))
-        split_budget = max(0, (max_new_count - retained_without_splits) // 7)
+        split_budget = max(0, (leaf_limit - retained_without_splits) // 7)
         if split_candidate_count > split_budget:
             candidate_indices = np.flatnonzero(split_candidates)
-            ranked_indices = candidate_indices[np.argsort(-scores[candidate_indices], kind="stable")]
+            ranked_indices = candidate_indices[np.argsort(-split_priority[candidate_indices], kind="stable")]
             split.fill(False)
             split[ranked_indices[:split_budget]] = True
             deferred_split_count = split_candidate_count - split_budget
@@ -198,7 +258,9 @@ def _build_refined_specs(
         old_to_new[old_leaf] = new_index
 
     new_count = len(new_coords)
-    if new_count > int(np.ceil(old_count * float(max_leaf_growth))):
+    if max_leaves is not None and new_count > max_leaves:
+        raise ValueError("refinement would exceed max_leaves")
+    if new_count > growth_limit:
         raise ValueError("refinement would exceed max_leaf_growth")
 
     if new_count == 0:
@@ -327,14 +389,19 @@ def refine_octree(
     min_depth: int = 0,
     max_depth: int | None = None,
     leaf_scores: Any | None = None,
+    split_priority: Any | None = None,
     max_leaf_growth: float = 2.0,
+    max_leaves: int | None = None,
     growth_policy: str = "error",
 ) -> RefinementResult:
     """Rebuild an adaptive octree from split/prune/merge leaf decisions.
 
-    ``growth_policy="error"`` rejects a rebuild that exceeds
-    ``max_leaf_growth``. ``growth_policy="ranked"`` defers the lowest-scoring
-    split candidates until the selected splits fit the same limit.
+    ``growth_policy="error"`` rejects a rebuild that exceeds either
+    ``max_leaf_growth`` or optional ``max_leaves``.
+    ``growth_policy="ranked"`` defers the lowest-priority splits and favors
+    lower leaf IDs when priorities tie. An optional ``split_priority`` overrides
+    ranking alone. Split eligibility, pruning, and merging use ``leaf_scores``
+    (nonnegative density by default).
     """
 
     if getattr(tree_or_cuda_tree, "branching", None) != "octree8":
@@ -364,6 +431,12 @@ def refine_octree(
         tensor_mode = False
 
     scores = _leaf_scores_cpu(tree_or_cuda_tree, sigma, leaf_scores)
+    if split_priority is not None and growth_policy != "ranked":
+        raise ValueError("split_priority requires growth_policy='ranked'")
+    priority = (
+        scores if split_priority is None
+        else _leaf_scores_cpu(tree_or_cuda_tree, sigma, split_priority, "split_priority")
+    )
     target_max_depth = int(tree_or_cuda_tree.max_depth) if max_depth is None else int(max_depth)
     (
         new_coords,
@@ -376,12 +449,14 @@ def refine_octree(
     ) = _build_refined_specs(
         tree_or_cuda_tree,
         scores,
+        priority,
         split_threshold=float(split_threshold),
         prune_threshold=float(prune_threshold),
         merge_threshold=None if merge_threshold is None else float(merge_threshold),
         min_depth=int(min_depth),
         max_depth=target_max_depth,
         max_leaf_growth=float(max_leaf_growth),
+        max_leaves=max_leaves,
         growth_policy=growth_policy,
     )
 
