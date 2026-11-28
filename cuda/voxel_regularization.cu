@@ -25,7 +25,6 @@ void check_cuda(cudaError_t result, const char* operation) {
 void validate_cuda_arguments(
     const VoxelAdjacencyDeviceView& adjacency,
     const float* values,
-    const float* output,
     std::size_t payload_rows,
     std::size_t channels,
     const VoxelLossOptions& options) {
@@ -37,9 +36,6 @@ void validate_cuda_arguments(
   }
   if (payload_rows != 0 && values == nullptr) {
     throw ValidationError("voxel values pointer cannot be null");
-  }
-  if (output == nullptr) {
-    throw ValidationError("voxel loss output pointer cannot be null");
   }
   if (!std::isfinite(options.huber_delta) || options.huber_delta <= 0.0f) {
     throw ValidationError("huber_delta must be finite and positive");
@@ -278,7 +274,10 @@ void voxel_neighbor_loss_forward_cuda(
     std::size_t channels,
     const VoxelLossOptions& options,
     CudaStreamHandle stream) {
-  validate_cuda_arguments(adjacency, values, loss, payload_rows, channels, options);
+  validate_cuda_arguments(adjacency, values, payload_rows, channels, options);
+  if (loss == nullptr) {
+    throw ValidationError("voxel loss output pointer cannot be null");
+  }
   if (normalizer == nullptr) {
     throw ValidationError("voxel loss normalizer pointer cannot be null");
   }
@@ -323,7 +322,10 @@ void voxel_neighbor_loss_backward_cuda(
     std::size_t channels,
     const VoxelLossOptions& options,
     CudaStreamHandle stream) {
-  validate_cuda_arguments(adjacency, values, grad_values, payload_rows, channels, options);
+  validate_cuda_arguments(adjacency, values, payload_rows, channels, options);
+  if (grad_values == nullptr && (payload_rows != 0 || adjacency.num_edges != 0)) {
+    throw ValidationError("voxel loss output pointer cannot be null");
+  }
   if (grad_loss == nullptr || normalizer == nullptr) {
     throw ValidationError("voxel loss gradient and normalizer pointers cannot be null");
   }
