@@ -526,9 +526,9 @@ def ray_color_regularization_enabled(args: argparse.Namespace) -> bool:
     return args.ray_color_weight > 0.0
 
 
-def make_tv_adjacency(tree: Any) -> Any:
+def make_tv_adjacency(tree: Any, *, profile: Any = None) -> Any:
     start = time.perf_counter()
-    adjacency = svo.build_voxel_adjacency(tree)
+    adjacency = svo.build_voxel_adjacency(tree) if profile is None else profile.build_adjacency(tree)
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     print(
         "tv_adjacency built "
@@ -539,7 +539,7 @@ def make_tv_adjacency(tree: Any) -> Any:
     return adjacency
 
 
-def maybe_make_tv_adjacency(tree: Any, max_build_leaves: int) -> Any | None:
+def maybe_make_tv_adjacency(tree: Any, max_build_leaves: int, *, profile: Any = None) -> Any | None:
     leaf_count = int(tree.num_leaves)
     if max_build_leaves > 0 and leaf_count > max_build_leaves:
         print(
@@ -548,7 +548,7 @@ def maybe_make_tv_adjacency(tree: Any, max_build_leaves: int) -> Any | None:
             "increase --tv-max-build-leaves or set it to 0 to force a full rebuild"
         )
         return None
-    return make_tv_adjacency(tree)
+    return make_tv_adjacency(tree, profile=profile)
 
 
 def active_tv_edge_count(tv_adjacency: Any | None, edge_samples: int) -> int:
@@ -789,7 +789,7 @@ def refine_training_state(
     return result.cuda_tree, raw_sigma, raw_color, optimizer, result.stats
 
 
-def train(args: argparse.Namespace) -> None:
+def train(args: argparse.Namespace, *, initial_state: Any = None, profile: Any = None) -> None:
     print("start train")
     torch = require_cuda_torch()
     device = "cuda"
@@ -820,17 +820,23 @@ def train(args: argparse.Namespace) -> None:
 
     dataset = dataset_to_cuda(torch, dataset_cpu, device)
     print("dataset on cuda")
-
-    tree = svo.Octree.full_grid(max_depth=args.max_depth, leaf_depth=args.leaf_depth, root_bounds=root_bounds)
-    print(f"svo created with root_bounds={root_bounds.tolist()}")
-
-    cuda_tree = tree.to("cuda")
+    if profile is not None:
+        profile.record_dataset(dataset)
+    if initial_state is None:
+        tree = svo.Octree.full_grid(max_depth=args.max_depth, leaf_depth=args.leaf_depth, root_bounds=root_bounds)
+        print(f"svo created with root_bounds={root_bounds.tolist()}")
+        cuda_tree = tree.to("cuda")
+        initial_description = f"max_depth={args.max_depth} leaf_depth={args.leaf_depth}"
+    else:
+        cuda_tree, raw_sigma, raw_color = initial_state(torch, device)
+        initial_description = f"max_depth={cuda_tree.max_depth} initial=saved"
     tv_adjacency = (
-        maybe_make_tv_adjacency(cuda_tree, args.tv_max_build_leaves)
+        maybe_make_tv_adjacency(cuda_tree, args.tv_max_build_leaves, profile=profile)
         if tv_regularization_enabled(args)
         else None
     )
-    raw_sigma, raw_color = make_parameters(torch, cuda_tree.num_leaves, device)
+    if initial_state is None:
+        raw_sigma, raw_color = make_parameters(torch, cuda_tree.num_leaves, device)
     optimizer = make_optimizer(torch, raw_sigma, raw_color, args.learning_rate)
 
     args.output.mkdir(parents=True, exist_ok=True)
@@ -840,14 +846,17 @@ def train(args: argparse.Namespace) -> None:
     )
     print(
         "refinement config "
-        f"max_depth={args.max_depth} leaf_depth={args.leaf_depth} "
+        f"{initial_description} "
         f"every={args.refine_every} warmup={args.refine_warmup} "
         f"split={args.split_threshold:g} prune={args.prune_threshold:g} "
         f"merge={args.merge_threshold:g} max_leaf_growth={args.max_leaf_growth:g} "
         f"growth_policy={args.growth_policy}"
     )
+    if profile is not None:
+        profile.record_checkpoint(0, cuda_tree, tv_adjacency, raw_sigma, raw_color)
 
     for step in range(1, args.steps + 1):
+        step_start = time.perf_counter() if profile is not None else 0.0
         should_log = step == 1 or step % args.log_every == 0
         origins, directions, target = sample_training_rays(
             torch,
@@ -938,12 +947,26 @@ def train(args: argparse.Namespace) -> None:
         loss = photo_loss + tv_loss + float(args.ray_color_weight) * ray_color_loss
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
+        if profile is not None:
+            profile.optimizer_start.record()
         optimizer.step()
+        if profile is not None:
+            profile.optimizer_end.record()
 
         photo_mse = float(photo_loss.detach().item())
         tv_value = float(tv_loss.detach().item())
         ray_color_value = float(ray_color_loss.detach().item())
         total_loss = float(loss.detach().item())
+        if profile is not None:
+            profile.record_step(
+                step,
+                wall_ms=(time.perf_counter() - step_start) * 1000.0,
+                render_ms=render_ms,
+                logged=should_log,
+                active_edges=active_tv_edge_count(tv_adjacency, args.tv_edge_samples),
+                photo_loss=photo_mse,
+                tv_loss=tv_value,
+            )
         if should_log:
             print(
                 f"step={step:05d} loss={total_loss:.6f} photo={photo_mse:.6f} "
@@ -968,6 +991,7 @@ def train(args: argparse.Namespace) -> None:
             write_png_rgb(args.output / f"step_{step:06d}.png", image_to_uint8(image))
 
         if args.refine_every > 0 and step >= args.refine_warmup and step % args.refine_every == 0:
+            refine_start = time.perf_counter() if profile is not None else 0.0
             cuda_tree, raw_sigma, raw_color, optimizer, stats = refine_training_state(
                 torch,
                 cuda_tree,
@@ -981,6 +1005,9 @@ def train(args: argparse.Namespace) -> None:
                 max_leaf_growth=args.max_leaf_growth,
                 growth_policy=args.growth_policy,
             )
+            if profile is not None:
+                torch.cuda.synchronize()
+                replacement_ms = (time.perf_counter() - refine_start) * 1000.0
             print(
                 "refine "
                 f"old={stats['old_leaves']} new={stats['new_leaves']} "
@@ -989,10 +1016,22 @@ def train(args: argparse.Namespace) -> None:
                 f"prune={stats['pruned_leaves']} merge={stats['merged_groups']}"
             )
             tv_adjacency = (
-                maybe_make_tv_adjacency(cuda_tree, args.tv_max_build_leaves)
+                maybe_make_tv_adjacency(cuda_tree, args.tv_max_build_leaves, profile=profile)
                 if tv_regularization_enabled(args)
                 else None
             )
+            if profile is not None:
+                torch.cuda.synchronize()
+                profile.record_checkpoint(
+                    step,
+                    cuda_tree,
+                    tv_adjacency,
+                    raw_sigma,
+                    raw_color,
+                    replacement_ms=replacement_ms,
+                    pause_ms=(time.perf_counter() - refine_start) * 1000.0,
+                    refinement=stats,
+                )
 
     if args.save_svo is not None:
         with torch.no_grad():
@@ -1002,7 +1041,7 @@ def train(args: argparse.Namespace) -> None:
         print(f"saved SVO scene to {args.save_svo}")
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=Path("data/nerf"), help="Default dataset directory.")
     parser.add_argument("--split", default="train", help="Dataset split name used when --transforms-json is omitted.")
@@ -1155,7 +1194,7 @@ def parse_args() -> argparse.Namespace:
         help="Use threads for low overhead or processes to bypass the GIL in the pure-Python PNG decoder.",
     )
     parser.add_argument("--seed", type=int, default=20260714)
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main() -> None:
