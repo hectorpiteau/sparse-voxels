@@ -24,6 +24,30 @@ Packed fields:
 
 Bitwise accessors are used on CPU and CUDA.
 
+### Morton order for uniform construction
+
+The CPU builder sorts uniform Octree8 voxels by their 3D Morton (Z-order)
+keys. Each group of three key bits stores the child slot
+`x_bit | (y_bit << 1) | (z_bit << 2)` at one level. Counting groups from the
+least significant bits, group `max_depth - 1` selects the root child. Voxels in
+the same subtree occupy a contiguous range in the sorted input. This gives the
+existing ascending child-slot leaf IDs and preserves descriptor layout, payload
+mapping, and serialized bytes.
+
+C++ callers can include `<svo/Morton.hpp>` and use
+`svo::morton_encode_3d(glm::ivec3)` to sort regular-grid voxels or group them
+by a shared octree prefix. Shifting a key right by three bits drops the
+finest child slot. The function accepts coordinates in `[0, 2^21)` per axis
+and returns a `std::uint64_t` key with 63 usable bits.
+`svo::morton_decode_3d(std::uint64_t)` recovers the original coordinate.
+Both functions are `constexpr` and throw `svo::ValidationError` for inputs
+outside their ranges. The builder supports grid depths up to 30 by sorting
+on the upper coordinate bits first, followed by the low 21 bits per axis.
+
+Wide4 uses its own child-slot order. Adaptive Octree8 keeps the leaf-spec
+builder's ordering, which emits a node's direct leaves before descending
+into its internal children.
+
 ## Wide4 Descriptor
 
 `branching="wide4"` uses a 4x4x4 child grid per node:
@@ -99,7 +123,6 @@ Current:
 
 Planned/future:
 
-- Morton ordering for construction and locality.
 - Brick leaves for dense local payloads.
 - Homogeneous tile values.
 - Relative child pointers.

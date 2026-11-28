@@ -5,12 +5,14 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
-#include <stdexcept>
+#include <span>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include <svo/Error.hpp>
+#include <svo/Morton.hpp>
 
 namespace svo {
 namespace {
@@ -18,11 +20,7 @@ namespace {
 constexpr std::uint32_t kDescriptorFieldLimit =
     static_cast<std::uint32_t>((1u << NodeDescriptor::kChildBaseBits) - 1u);
 constexpr std::uint64_t kWideChildCount = 64;
-
-struct BuildVoxel {
-  glm::ivec3 coordinate{};
-  std::uint32_t payload_index = 0u;
-};
+constexpr int kMaxBuildDepth = 30;
 
 bool lexicographic_less(const glm::ivec3& lhs, const glm::ivec3& rhs) noexcept;
 bool lexicographic_equal(const glm::ivec3& lhs, const glm::ivec3& rhs) noexcept;
@@ -54,13 +52,52 @@ bool lexicographic_equal(const glm::ivec3& lhs, const glm::ivec3& rhs) noexcept 
   return lhs.x == rhs.x && lhs.y == rhs.y && lhs.z == rhs.z;
 }
 
-bool build_voxel_less(const BuildVoxel& lhs, const BuildVoxel& rhs) noexcept {
-  return lexicographic_less(lhs.coordinate, rhs.coordinate);
-}
+struct BuildVoxel {
+  glm::ivec3 coordinate;
+  std::uint32_t payload_index;
 
-bool build_voxel_same_coordinate(const BuildVoxel& lhs, const BuildVoxel& rhs) noexcept {
-  return lexicographic_equal(lhs.coordinate, rhs.coordinate);
-}
+  bool operator<(const BuildVoxel& rhs) const noexcept {
+    return lexicographic_less(coordinate, rhs.coordinate);
+  }
+
+  bool same_coordinate(const BuildVoxel& rhs) const noexcept {
+    return lexicographic_equal(coordinate, rhs.coordinate);
+  }
+};
+
+struct MortonVoxel {
+  MortonVoxel(const glm::ivec3& coordinate, std::uint32_t payload_index)
+      : suffix(morton_encode_3d(coordinate & kSuffixMask)),
+        prefix(static_cast<std::uint32_t>(morton_encode_3d(coordinate >> kMortonBitsPerAxis))),
+        payload_index(payload_index) {}
+
+  bool operator<(const MortonVoxel& rhs) const noexcept {
+    return std::tie(prefix, suffix) < std::tie(rhs.prefix, rhs.suffix);
+  }
+
+  bool same_coordinate(const MortonVoxel& rhs) const noexcept {
+    return prefix == rhs.prefix && suffix == rhs.suffix;
+  }
+
+  std::size_t child_slot(int coordinate_bit) const noexcept {
+    if (coordinate_bit >= kMortonBitsPerAxis) {
+      return (prefix >> (3 * (coordinate_bit - kMortonBitsPerAxis))) & 7u;
+    }
+    return (suffix >> (3 * coordinate_bit)) & 7u;
+  }
+
+  glm::ivec3 coordinate() const {
+    return (morton_decode_3d(prefix) << kMortonBitsPerAxis) | morton_decode_3d(suffix);
+  }
+
+  static constexpr int kSuffixMask = (1 << kMortonBitsPerAxis) - 1;
+  static_assert(3 * (kMaxBuildDepth - kMortonBitsPerAxis) <= std::numeric_limits<std::uint32_t>::digits);
+  // The low 21 coordinate bits per axis fit in one code. A second code
+  // preserves the high bits at depths 22 through 30.
+  std::uint64_t suffix;
+  std::uint32_t prefix;
+  std::uint32_t payload_index;
+};
 
 int child_index_for_depth(const glm::ivec3& coordinate, int child_depth) noexcept {
   const int x_bit = (coordinate.x >> child_depth) & 1;
@@ -237,63 +274,47 @@ void emit_leaf_spec_node_at(
   }
 }
 
-void emit_node_at(
+void emit_morton_node_at(
     std::size_t node_index,
-    const std::vector<BuildVoxel>& voxels,
+    std::span<const MortonVoxel> voxels,
     int depth_remaining,
+    int max_depth,
     bool use_custom_payload_indices,
     std::vector<NodeDescriptor>& nodes,
     std::vector<std::uint32_t>& leaf_payload_indices,
-    std::vector<LeafSpec>* ordered_leaf_specs) {
-  std::array<std::vector<BuildVoxel>, 8> buckets;
+    std::vector<LeafSpec>& ordered_leaf_specs) {
   std::uint8_t child_mask = 0u;
-  std::uint8_t leaf_mask = 0u;
-
-  if (depth_remaining <= 0) {
-    throw ValidationError("builder encountered a non-positive depth while emitting a node");
-  }
-
-  for (const BuildVoxel& voxel : voxels) {
-    const int child_index = child_index_for_depth(voxel.coordinate, depth_remaining - 1);
-    buckets[static_cast<std::size_t>(child_index)].push_back(voxel);
-  }
-
   if (depth_remaining == 1) {
     const std::size_t payload_base = leaf_payload_indices.size();
     check_descriptor_capacity(payload_base, "payload_base");
 
-    for (std::size_t child_index = 0; child_index < buckets.size(); ++child_index) {
-      if (buckets[child_index].empty()) {
-        continue;
-      }
-
-      child_mask = static_cast<std::uint8_t>(child_mask | (1u << child_index));
-      leaf_mask = static_cast<std::uint8_t>(leaf_mask | (1u << child_index));
-
+    for (const MortonVoxel& voxel : voxels) {
+      child_mask = static_cast<std::uint8_t>(child_mask | (1u << voxel.child_slot(0)));
       check_descriptor_capacity(leaf_payload_indices.size(), "payload index");
       const std::uint32_t payload_index = use_custom_payload_indices
-          ? buckets[child_index].front().payload_index
+          ? voxel.payload_index
           : static_cast<std::uint32_t>(leaf_payload_indices.size());
       leaf_payload_indices.push_back(payload_index);
-      if (ordered_leaf_specs != nullptr) {
-        ordered_leaf_specs->push_back(LeafSpec{buckets[child_index].front().coordinate, 0, payload_index});
-      }
+      ordered_leaf_specs.push_back(LeafSpec{voxel.coordinate(), max_depth, payload_index});
     }
 
-    nodes[node_index] = NodeDescriptor::pack(child_mask, leaf_mask, 0u, static_cast<std::uint32_t>(payload_base));
+    nodes[node_index] = NodeDescriptor::pack(child_mask, child_mask, 0u, static_cast<std::uint32_t>(payload_base));
     return;
   }
 
-  std::array<std::size_t, 8> child_root_indices{};
+  std::array<std::span<const MortonVoxel>, 8> children{};
   std::size_t internal_child_count = 0;
-
-  for (std::size_t child_index = 0; child_index < buckets.size(); ++child_index) {
-    if (buckets[child_index].empty()) {
-      continue;
-    }
-
-    child_mask = static_cast<std::uint8_t>(child_mask | (1u << child_index));
-    child_root_indices[child_index] = internal_child_count;
+  const int coordinate_bit = depth_remaining - 1;
+  // All voxels in this span share the parent prefix and are sorted by child slot.
+  while (!voxels.empty()) {
+    const std::size_t slot = voxels.front().child_slot(coordinate_bit);
+    const auto end = std::partition_point(voxels.begin(), voxels.end(), [coordinate_bit, slot](const MortonVoxel& voxel) {
+      return voxel.child_slot(coordinate_bit) == slot;
+    });
+    const auto count = static_cast<std::size_t>(end - voxels.begin());
+    children[slot] = voxels.first(count);
+    voxels = voxels.subspan(count);
+    child_mask = static_cast<std::uint8_t>(child_mask | (1u << slot));
     ++internal_child_count;
   }
 
@@ -302,18 +323,19 @@ void emit_node_at(
   check_descriptor_capacity(child_base + internal_child_count, "child span");
 
   nodes.resize(nodes.size() + internal_child_count);
-  nodes[node_index] = NodeDescriptor::pack(child_mask, leaf_mask, static_cast<std::uint32_t>(child_base), 0u);
+  nodes[node_index] = NodeDescriptor::pack(child_mask, 0u, static_cast<std::uint32_t>(child_base), 0u);
 
-  for (std::size_t child_index = 0; child_index < buckets.size(); ++child_index) {
-    if (buckets[child_index].empty()) {
+  std::size_t child_node_index = child_base;
+  for (const auto child : children) {
+    if (child.empty()) {
       continue;
     }
 
-    const std::size_t child_node_index = child_base + child_root_indices[child_index];
-    emit_node_at(
-        child_node_index,
-        buckets[child_index],
+    emit_morton_node_at(
+        child_node_index++,
+        child,
         depth_remaining - 1,
+        max_depth,
         use_custom_payload_indices,
         nodes,
         leaf_payload_indices,
@@ -405,7 +427,7 @@ void emit_wide_node_at(
 void validate_build_options_and_coordinate_bounds(
     const std::vector<glm::ivec3>& coordinates,
     const BuildOptions& options) {
-  if (options.max_depth < 0 || options.max_depth > 30) {
+  if (options.max_depth < 0 || options.max_depth > kMaxBuildDepth) {
     throw ValidationError("max_depth must be in the range [0, 30]");
   }
   if (options.branching == BranchingMode::Wide4 && (options.max_depth % 2) != 0) {
@@ -425,59 +447,31 @@ void validate_build_options_and_coordinate_bounds(
   }
 }
 
-std::vector<BuildVoxel> validate_and_normalize_identity_voxels(
+template <typename Voxel>
+std::vector<Voxel> normalize_voxels(
     const std::vector<glm::ivec3>& coordinates,
-    const BuildOptions& options) {
-  validate_build_options_and_coordinate_bounds(coordinates, options);
-
-  std::vector<glm::ivec3> unique_coordinates = coordinates;
-  std::sort(unique_coordinates.begin(), unique_coordinates.end(), lexicographic_less);
-  unique_coordinates.erase(
-      std::unique(unique_coordinates.begin(), unique_coordinates.end(), lexicographic_equal),
-      unique_coordinates.end());
-
-  check_descriptor_capacity(unique_coordinates.size(), "leaf count");
-
-  std::vector<BuildVoxel> voxels;
-  voxels.reserve(unique_coordinates.size());
-  for (const glm::ivec3& coordinate : unique_coordinates) {
-    voxels.push_back(BuildVoxel{coordinate, 0u});
-  }
-  return voxels;
-}
-
-std::vector<BuildVoxel> validate_and_normalize_payload_voxels(
-    const std::vector<glm::ivec3>& coordinates,
-    const std::vector<std::uint32_t>& payload_indices,
-    const BuildOptions& options) {
-  validate_build_options_and_coordinate_bounds(coordinates, options);
-
-  if (payload_indices.size() != coordinates.size()) {
-    throw ValidationError("payload_indices must have the same length as coordinates");
-  }
-
+    const std::vector<std::uint32_t>* payload_indices) {
   constexpr std::uint32_t kMaxReturnedIndex = static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
-  std::vector<BuildVoxel> voxels;
+  std::vector<Voxel> voxels;
   voxels.reserve(coordinates.size());
 
   for (std::size_t index = 0; index < coordinates.size(); ++index) {
-    if (payload_indices[index] > kMaxReturnedIndex) {
+    const std::uint32_t payload = payload_indices != nullptr ? (*payload_indices)[index] : 0u;
+    if (payload > kMaxReturnedIndex) {
       throw ValidationError("payload_indices must be representable as int32");
     }
-    voxels.push_back(BuildVoxel{coordinates[index], payload_indices[index]});
+    voxels.emplace_back(coordinates[index], payload);
   }
 
-  std::sort(voxels.begin(), voxels.end(), build_voxel_less);
-
-  for (std::size_t index = 1; index < voxels.size(); ++index) {
-    if (build_voxel_same_coordinate(voxels[index - 1], voxels[index]) &&
-        voxels[index - 1].payload_index != voxels[index].payload_index) {
-      throw ValidationError("duplicate voxel coordinates must have matching payload indices");
-    }
-  }
-
+  std::sort(voxels.begin(), voxels.end());
   voxels.erase(
-      std::unique(voxels.begin(), voxels.end(), build_voxel_same_coordinate),
+      std::unique(voxels.begin(), voxels.end(), [](const Voxel& lhs, const Voxel& rhs) {
+        const bool same_coordinate = lhs.same_coordinate(rhs);
+        if (same_coordinate && lhs.payload_index != rhs.payload_index) {
+          throw ValidationError("duplicate voxel coordinates must have matching payload indices");
+        }
+        return same_coordinate;
+      }),
       voxels.end());
 
   check_descriptor_capacity(voxels.size(), "leaf count");
@@ -485,10 +479,16 @@ std::vector<BuildVoxel> validate_and_normalize_payload_voxels(
 }
 
 Octree build_octree_from_voxels(
-    std::vector<BuildVoxel> voxels,
-    const BuildOptions& options,
-    bool use_custom_payload_indices) {
-  if (voxels.empty()) {
+    const std::vector<glm::ivec3>& coordinates,
+    const std::vector<std::uint32_t>* payload_indices,
+    const BuildOptions& options) {
+  validate_build_options_and_coordinate_bounds(coordinates, options);
+  const bool use_custom_payload_indices = payload_indices != nullptr;
+  if (use_custom_payload_indices && payload_indices->size() != coordinates.size()) {
+    throw ValidationError("payload_indices must have the same length as coordinates");
+  }
+
+  if (coordinates.empty()) {
     Octree octree{
         options.max_depth,
         Device::CPU,
@@ -503,8 +503,9 @@ Octree build_octree_from_voxels(
   }
 
   if (options.branching == BranchingMode::Wide4) {
+    const auto voxels = normalize_voxels<BuildVoxel>(coordinates, payload_indices);
     if (options.max_depth == 0) {
-      const std::uint32_t root_payload_index = use_custom_payload_indices ? voxels.front().payload_index : 0u;
+      const std::uint32_t root_payload_index = voxels.front().payload_index;
       std::vector<WideNodeDescriptor> nodes{
           WideNodeDescriptor::pack(1ull, 1ull, 0u, 0u)};
       std::vector<std::uint32_t> leaf_payload_indices{root_payload_index};
@@ -541,8 +542,9 @@ Octree build_octree_from_voxels(
     return octree;
   }
 
+  const auto voxels = normalize_voxels<MortonVoxel>(coordinates, payload_indices);
   if (options.max_depth == 0) {
-    const std::uint32_t root_payload_index = use_custom_payload_indices ? voxels.front().payload_index : 0u;
+    const std::uint32_t root_payload_index = voxels.front().payload_index;
     std::vector<NodeDescriptor> nodes{
         NodeDescriptor::pack(0b00000001u, 0b00000001u, 0u, 0u)};
     std::vector<std::uint32_t> leaf_payload_indices{root_payload_index};
@@ -564,17 +566,15 @@ Octree build_octree_from_voxels(
 
   std::vector<LeafSpec> leaf_specs;
   leaf_specs.reserve(voxels.size());
-  emit_node_at(
+  emit_morton_node_at(
       0,
       voxels,
+      options.max_depth,
       options.max_depth,
       use_custom_payload_indices,
       nodes,
       leaf_payload_indices,
-      &leaf_specs);
-  for (LeafSpec& spec : leaf_specs) {
-    spec.depth = options.max_depth;
-  }
+      leaf_specs);
 
   Octree octree{
       options.max_depth,
@@ -590,20 +590,14 @@ Octree build_octree_from_voxels(
 }  // namespace
 
 Octree build_octree_cpu(const std::vector<glm::ivec3>& coordinates, const BuildOptions& options) {
-  return build_octree_from_voxels(
-      validate_and_normalize_identity_voxels(coordinates, options),
-      options,
-      false);
+  return build_octree_from_voxels(coordinates, nullptr, options);
 }
 
 Octree build_octree_cpu(
     const std::vector<glm::ivec3>& coordinates,
     const std::vector<std::uint32_t>& payload_indices,
     const BuildOptions& options) {
-  return build_octree_from_voxels(
-      validate_and_normalize_payload_voxels(coordinates, payload_indices, options),
-      options,
-      true);
+  return build_octree_from_voxels(coordinates, &payload_indices, options);
 }
 
 Octree build_octree_from_leaf_specs_cpu(
