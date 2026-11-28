@@ -21,7 +21,8 @@ by the distance between leaf centers along the face normal. Both quantities use
 the physical root bounds, including when the axis lengths differ. Contacts
 between leaves mapped to the same payload row contribute no edge.
 
-Wide4 adjacency reads the packed descriptors and payload mapping directly. It
+Octree8 adjacency uses leaf specs for leaf geometry and payload rows. Wide4
+adjacency reads the packed descriptors and payload mapping directly. It
 supports mixed-depth descriptors at even binary depths and can rebuild the
 graph after loading an existing Wide4 `.svo` file. The Wide4 voxel builder emits
 uniform-depth leaves.
@@ -60,6 +61,10 @@ Payloads have shape `(P,)` or `(P, C)`. NumPy values use the CPU reference
 implementation. CUDA Torch float32 values use native CUDA forward and backward
 kernels. Gradients are produced only for `values`; adjacency, topology,
 importance, and sampling decisions are non-differentiable.
+
+Provide enough rows to cover the largest payload index referenced by an edge.
+An adjacency with no edges accepts zero rows and yields zero loss and zero
+CUDA gradients.
 
 Supported penalties:
 

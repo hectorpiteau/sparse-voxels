@@ -35,6 +35,15 @@ def _remapped_tree(branching: str, payload_indices: tuple[int, ...] = (4, 1, 3, 
     )
 
 
+def _wide4_tree_with_shared_row() -> svo.Octree:
+    return svo.Octree.from_voxels(
+        np.array([[0, 0, 0], [1, 0, 0]], dtype=np.int32),
+        max_depth=2,
+        payload_indices=np.array([0, 0], dtype=np.int32),
+        branching="wide4",
+    )
+
+
 def _torch_cuda():
     torch = pytest.importorskip("torch")
     if not svo.cuda_enabled():
@@ -99,6 +108,28 @@ def test_wide4_adjacency_survives_serialization(tmp_path) -> None:
     )
 
 
+@pytest.mark.parametrize("rows", [1, 0])
+def test_wide4_empty_adjacency_numpy(rows: int) -> None:
+    adjacency = svo.build_voxel_adjacency(_wide4_tree_with_shared_row())
+    assert adjacency.num_leaves == 2
+    assert adjacency.num_edges == 0
+    assert svo.voxel_neighbor_loss(adjacency, np.full(rows, 3.0, dtype=np.float32)) == 0.0
+
+
+@pytest.mark.parametrize("rows", [1, 0])
+def test_wide4_empty_adjacency_torch_cuda(rows: int) -> None:
+    torch = _torch_cuda()
+    adjacency = svo.build_voxel_adjacency(_wide4_tree_with_shared_row().to("cuda"))
+    assert adjacency.num_edges == 0
+    values = torch.full((rows,), 3.0, device="cuda", dtype=torch.float32, requires_grad=True)
+
+    loss = svo.voxel_neighbor_loss(adjacency, values)
+    loss.backward()
+
+    assert loss.item() == 0.0
+    torch.testing.assert_close(values.grad, torch.zeros_like(values))
+
+
 def test_voxel_neighbor_loss_numpy_penalties_and_importance() -> None:
     tree = svo.Octree.from_voxels(
         np.array([[0, 0, 0], [1, 0, 0]], dtype=np.int32),
@@ -145,6 +176,12 @@ def test_voxel_neighbor_loss_rejects_invalid_inputs() -> None:
     adjacency = svo.build_voxel_adjacency(_dense_depth_one_tree())
     values = np.ones(8, dtype=np.float32)
 
+    with pytest.raises(svo.ValidationError, match="adjacency payload row"):
+        svo.voxel_neighbor_loss(adjacency, values[:-1])
+    with pytest.raises(ValueError, match="values must have shape"):
+        svo.voxel_neighbor_loss(adjacency, values.reshape(8, 1, 1))
+    with pytest.raises(TypeError, match="dtype"):
+        svo.voxel_neighbor_loss(adjacency, values.astype(np.int32))
     with pytest.raises(ValueError, match="penalty"):
         svo.voxel_neighbor_loss(adjacency, values, penalty="bad")
     with pytest.raises(ValueError, match="sample_count"):

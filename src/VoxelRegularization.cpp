@@ -30,6 +30,12 @@ struct TraversalCell {
   int size = 0;
 };
 
+struct AdjacencyLeaf {
+  glm::ivec3 coord_min;
+  int size;
+  std::uint32_t payload_index;
+};
+
 std::uint64_t hash_bytes(std::uint64_t hash, const void* data, std::size_t size) noexcept {
   const auto* bytes = static_cast<const unsigned char*>(data);
   for (std::size_t index = 0; index < size; ++index) {
@@ -195,16 +201,31 @@ class AdjacencyBuilder {
     }
   }
 
-  void emit_edge(const TraversalCell& lower, const TraversalCell& upper, int axis) {
+  AdjacencyLeaf resolve_leaf(const TraversalCell& cell) const {
+    if constexpr (std::is_same_v<Descriptor, NodeDescriptor>) {
+      // Octree8 uses the same leaf metadata for both edges and the topology signature.
+      const LeafSpec& spec = octree_.leaf_specs().at(cell.index);
+      if (spec.depth < 0 || spec.depth > octree_.max_depth()) {
+        throw ValidationError("voxel adjacency encountered a leaf spec outside the tree depth range");
+      }
+      return {spec.coord_min, 1 << (octree_.max_depth() - spec.depth), spec.payload_index};
+    } else {
+      return {cell.coord_min, cell.size, octree_.leaf_payload_indices().at(cell.index)};
+    }
+  }
+
+  void emit_edge(const TraversalCell& lower_cell, const TraversalCell& upper_cell, int axis) {
+    const AdjacencyLeaf lower = resolve_leaf(lower_cell);
+    const AdjacencyLeaf upper = resolve_leaf(upper_cell);
     double area = 1.0;
     for (int candidate_axis = 0; candidate_axis < 3; ++candidate_axis) {
       if (candidate_axis == axis) {
         continue;
       }
-      const int overlap_min = std::max(lower.coord_min[candidate_axis], upper.coord_min[candidate_axis]);
-      const int overlap_max = std::min(
-          lower.coord_min[candidate_axis] + lower.size,
-          upper.coord_min[candidate_axis] + upper.size);
+      const std::int64_t lower_min = lower.coord_min[candidate_axis];
+      const std::int64_t upper_min = upper.coord_min[candidate_axis];
+      const std::int64_t overlap_min = std::max(lower_min, upper_min);
+      const std::int64_t overlap_max = std::min(lower_min + lower.size, upper_min + upper.size);
       if (overlap_max <= overlap_min) {
         return;
       }
@@ -231,8 +252,8 @@ class AdjacencyBuilder {
       throw ValidationError("voxel adjacency weight is outside the float32 range");
     }
 
-    const std::uint32_t source = octree_.leaf_payload_indices().at(lower.index);
-    const std::uint32_t destination = octree_.leaf_payload_indices().at(upper.index);
+    const std::uint32_t source = lower.payload_index;
+    const std::uint32_t destination = upper.payload_index;
     if (source == destination) {
       return;
     }
@@ -401,7 +422,7 @@ VoxelAdjacency::VoxelAdjacency(
     has_payload = true;
   }
   minimum_payload_rows_ =
-      has_payload ? static_cast<std::size_t>(maximum_payload_index) + 1u : num_leaves_;
+      has_payload ? static_cast<std::size_t>(maximum_payload_index) + 1u : 0u;
   validate();
 }
 

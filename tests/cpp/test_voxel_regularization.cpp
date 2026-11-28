@@ -109,6 +109,47 @@ void test_mixed_depth_interface() {
   require(cross_face_edges == 4, "coarse face should pair with all four touching fine leaves");
 }
 
+void test_octree8_leaf_spec_compatibility() {
+  svo::BuildOptions options;
+  options.max_depth = 2;
+  const svo::Octree original = svo::Octree::from_voxels_cpu({{0, 0, 0}, {1, 0, 0}}, options);
+  const svo::Octree remapped{
+      options.max_depth, svo::Device::CPU, options.root_bounds, original.nodes(),
+      {0u, 2u}, original.leaf_specs()};
+  remapped.validate();
+
+  const auto original_adjacency = svo::build_voxel_adjacency(original);
+  const auto remapped_adjacency = svo::build_voxel_adjacency(remapped);
+  require(
+      remapped_adjacency.topology_signature() == original_adjacency.topology_signature(),
+      "Octree8 signature should follow leaf specs across packed payload remaps");
+  require(
+      remapped_adjacency.sources() == std::vector<std::uint32_t>{0u} &&
+          remapped_adjacency.destinations() == std::vector<std::uint32_t>{1u},
+      "Octree8 adjacency should take edge endpoints from leaf specs");
+  require(remapped_adjacency.minimum_payload_rows() == 2, "Octree8 loss should require two rows");
+  const float values[] = {1.0f, 3.0f};
+  require_close(
+      svo::voxel_neighbor_loss_float(remapped_adjacency, values, 2, 1, nullptr),
+      4.0, 0.0, "Octree8 loss should use the leaf spec rows");
+
+  auto shifted_specs = original.leaf_specs();
+  shifted_specs[1].coord_min.x = 2;
+  const svo::Octree shifted{
+      options.max_depth, svo::Device::CPU, options.root_bounds, original.nodes(),
+      original.leaf_payload_indices(), shifted_specs};
+  shifted.validate();
+
+  const auto shifted_adjacency = svo::build_voxel_adjacency(shifted);
+  require(
+      shifted_adjacency.topology_signature() != original_adjacency.topology_signature(),
+      "Octree8 signature should reflect leaf spec geometry changes");
+  require(shifted_adjacency.num_edges() == 1, "packed leaves should still supply the interface");
+  require_close(
+      shifted_adjacency.weights()[0], 0.125, 0.0,
+      "Octree8 edge weight should use the leaf spec center distance");
+}
+
 void test_anisotropic_root_weight() {
   svo::BuildOptions options;
   options.max_depth = 1;
@@ -321,6 +362,7 @@ int main() {
   test_empty_single_and_sparse_trees();
   test_dense_depth_one_edges();
   test_mixed_depth_interface();
+  test_octree8_leaf_spec_compatibility();
   test_anisotropic_root_weight();
   test_wide4_mixed_depth_parity();
   test_loss_penalties_reductions_and_importance();
