@@ -91,21 +91,21 @@ def _create_venv(env_dir: Path) -> None:
     venv.EnvBuilder(with_pip=True).create(env_dir)
 
 
-def _install_wheel(venv_python: Path, wheel: Path) -> None:
+def _install_artifact(venv_python: Path, artifact: Path, cwd: Path) -> None:
     uv = shutil.which("uv")
     if uv is not None:
         subprocess.run(
-            [uv, "pip", "install", "--python", str(venv_python), str(wheel)],
+            [uv, "pip", "install", "--python", str(venv_python), str(artifact)],
             check=True,
-            cwd=ROOT,
+            cwd=cwd,
             env=_uv_env(),
         )
         return
 
-    subprocess.run([str(venv_python), "-m", "pip", "install", str(wheel)], check=True, cwd=ROOT)
+    subprocess.run([str(venv_python), "-m", "pip", "install", str(artifact)], check=True, cwd=cwd)
 
 
-def _run_installed_smoke(venv_python: Path, cwd: Path) -> None:
+def _run_installed_smoke(venv_python: Path, version: str, cwd: Path) -> None:
     smoke = r"""
 import subprocess
 import sys
@@ -113,8 +113,7 @@ import sys
 import numpy as np
 import svo
 
-assert isinstance(svo.__version__, str)
-assert svo.__version__
+assert svo.__version__ == sys.argv[1], (svo.__version__, sys.argv[1])
 info = svo.build_info()
 assert isinstance(info["cuda_enabled"], bool)
 assert isinstance(info["core_version"], str)
@@ -153,7 +152,7 @@ assert depth.shape == (1,)
 assert opacity.shape == (1,)
 
 result = subprocess.run(
-    [sys.executable, "-m", "svo.info"],
+    [sys.executable, "-I", "-m", "svo.info"],
     check=True,
     text=True,
     capture_output=True,
@@ -162,29 +161,40 @@ assert "svo version:" in result.stdout
 assert "C++ core version:" in result.stdout
 assert "extension path:" in result.stdout
 """
-    subprocess.run([str(venv_python), "-c", textwrap.dedent(smoke)], check=True, cwd=cwd)
+    subprocess.run([str(venv_python), "-I", "-c", textwrap.dedent(smoke), version], check=True, cwd=cwd)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist-dir", type=Path, default=ROOT / "dist")
     parser.add_argument("--skip-install", action="store_true", help="Only inspect wheel and sdist contents.")
+    parser.add_argument("--for-upload", action="store_true", help="Require a manylinux wheel and a public version.")
     args = parser.parse_args()
 
-    wheel = _latest("sparse_voxel_octree-*.whl", args.dist_dir)
-    sdist = _latest("sparse_voxel_octree-*.tar.gz", args.dist_dir)
+    dist_dir = args.dist_dir.resolve()
+    wheel = _latest("sparse_voxel_octree-*.whl", dist_dir)
+    sdist = _latest("sparse_voxel_octree-*.tar.gz", dist_dir)
+    version = wheel.name.split("-")[1]
+    if sdist.name != f"sparse_voxel_octree-{version}.tar.gz":
+        parser.error(f"wheel and sdist versions differ: {wheel.name}, {sdist.name}")
+
+    if args.for_upload:
+        platforms = wheel.stem.rsplit("-", 1)[-1].split(".")
+        if "+" in version or not all(tag.startswith("manylinux") for tag in platforms):
+            parser.error("upload requires a manylinux wheel without a local version")
 
     _check_wheel_contents(wheel)
     _check_sdist_contents(sdist)
 
     if not args.skip_install:
-        with tempfile.TemporaryDirectory(prefix="svo-package-") as tmp:
-            tmpdir = Path(tmp)
-            env_dir = tmpdir / "venv"
-            _create_venv(env_dir)
-            python = _venv_python(env_dir)
-            _install_wheel(python, wheel)
-            _run_installed_smoke(python, tmpdir)
+        for artifact in (wheel, sdist):
+            with tempfile.TemporaryDirectory(prefix="svo-package-") as tmp:
+                tmpdir = Path(tmp)
+                env_dir = tmpdir / "venv"
+                _create_venv(env_dir)
+                python = _venv_python(env_dir)
+                _install_artifact(python, artifact, tmpdir)
+                _run_installed_smoke(python, version, tmpdir)
 
     print(f"package artifacts ok: {wheel.name}, {sdist.name}")
 

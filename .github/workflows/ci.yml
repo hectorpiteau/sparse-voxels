@@ -47,7 +47,7 @@ jobs:
         with:
           enable-cache: true
       - name: Run Python tests
-        run: uv run --extra test python -m pytest tests/python -q
+        run: uv run --python ${{ matrix.python-version }} --extra test python -m pytest tests/python -q
 
   cmake-cpu:
     name: CMake CPU tests
@@ -77,11 +77,18 @@ jobs:
         with:
           enable-cache: true
       - name: Build wheel and sdist
-        run: uv build
+        run: uv build --no-sources --out-dir dist/raw
+      - name: Repair Linux wheel
+        run: |
+          uv tool run --python 3.12 --with patchelf auditwheel repair --wheel-dir dist dist/raw/*.whl
+          mv dist/raw/*.tar.gz dist/
       - name: Check package artifacts
-        run: uv run python scripts/check_package.py
+        run: python scripts/check_package.py
       - name: Upload distributions
         uses: actions/upload-artifact@v4
         with:
           name: sparse-voxels-dist
-          path: dist/*
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error

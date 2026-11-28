@@ -19,7 +19,29 @@ uv build
 Validate artifacts:
 
 ```bash
-uv run python scripts/check_package.py
+uv run --no-project python scripts/check_package.py
+```
+
+The checker inspects both archives and installs each into its own clean virtual
+environment. Both installs run the same query, camera, rendering, and CLI
+smoke checks from a temporary directory. Installing the sdist requires CMake
+and a C++20 compiler.
+
+### Local publishing dry run
+
+On Linux x86_64, build and check the files that the Publish workflow would
+upload:
+
+```bash
+dist_dir=$(mktemp -d)
+SETUPTOOLS_SCM_OVERRIDES_FOR_SPARSE_VOXEL_OCTREE='{local_scheme = "no-local-version"}' \
+  uv build --python 3.10 --no-sources --out-dir "$dist_dir/raw"
+uv tool run --python 3.12 --with patchelf auditwheel repair \
+  --wheel-dir "$dist_dir" "$dist_dir"/raw/*.whl
+mv "$dist_dir"/raw/*.tar.gz "$dist_dir/"
+uv run --no-project --python 3.10 python scripts/check_package.py \
+  --dist-dir "$dist_dir" --for-upload
+uv tool run --python 3.12 twine check --strict "$dist_dir"/*.whl "$dist_dir"/*.tar.gz
 ```
 
 ## Runtime Wheel Policy
@@ -33,6 +55,11 @@ The PyPI wheel is Python-runtime-only. It contains:
 
 It does not contain C++ headers, GLM headers, CMake package files, or the static
 C++ library. C++ users should build/install from source with CMake.
+
+The publishing workflow builds a CPU wheel for CPython 3.10 on Linux x86_64.
+`auditwheel` determines the manylinux compatibility tag from the built
+extension. For other supported Python versions, use the sdist with a local
+compiler.
 
 ## Versioning
 
@@ -61,19 +88,28 @@ Pull requests run:
 - Wheel/sdist build and package smoke.
 
 CUDA CI is optional and uses a self-hosted runner labeled `self-hosted`, `linux`,
-`x64`, and `cuda`.
+`x64`, and `cuda`. Dispatch it manually or label a pull request `gpu-ci`.
+The runner needs a CUDA toolkit with `nvcc` and an NVIDIA driver and GPU that
+support both the toolkit and the CUDA 12.8 PyTorch wheel. The job checks that
+both the extension and PyTorch can use CUDA before running Python tests.
 
 Publishing uses PyPI Trusted Publishing through GitHub Actions environments:
 
-- `testpypi` for manual TestPyPI publishing.
-- `pypi` for tag-based PyPI publishing.
+- `testpypi` for manual TestPyPI publishing from a selected ref. The build uses
+  the public part of the Git-derived version. Select a ref with a version that
+  is still available on TestPyPI.
+- `pypi` for PyPI publishing when a `v*` tag is pushed.
+
+Each index needs its own trusted publisher for
+`hectorpiteau/sparse-voxels`, workflow `publish.yml`, and the corresponding
+GitHub environment. The index must accept the project name and distribution
+version, and any GitHub environment approvals must be satisfied.
 
 ## Release Checklist
 
 1. Review API compatibility impact.
 2. Choose patch/minor/major.
-3. Run lint, tests, CMake tests, and package smoke.
-4. Create an annotated `vX.Y.Z` tag.
-5. Push the tag.
-6. Validate TestPyPI if needed.
-7. Publish to PyPI through the trusted workflow.
+3. Run lint, Python tests, CMake tests, and the local publishing dry run.
+4. Validate a development build on TestPyPI if needed.
+5. Create an annotated `vX.Y.Z` tag.
+6. Push the tag to trigger PyPI publishing through the trusted workflow.
