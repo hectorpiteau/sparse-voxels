@@ -6,8 +6,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -20,7 +22,7 @@ void require(bool condition, const std::string& message) {
 }
 
 void require_close(float actual, float expected, float tolerance, const std::string& message) {
-  if (std::fabs(actual - expected) > tolerance) {
+  if (!(std::fabs(actual - expected) <= tolerance)) {
     std::cerr << message << ": actual=" << actual << " expected=" << expected << '\n';
     std::exit(1);
   }
@@ -145,7 +147,8 @@ void compare_coarse_cuda_to_direct(
     const std::vector<glm::vec3>& origins,
     const std::vector<glm::vec3>& directions,
     const std::vector<float>& sigma,
-    const std::vector<float>& color) {
+    const std::vector<float>& color,
+    int resolution = 16) {
   auto device_payload_indices =
       svo::DeviceBuffer<std::uint32_t>::from_host(octree.leaf_payload_indices(), svo::Device::CUDA);
   auto device_origins = svo::DeviceBuffer<glm::vec3>::from_host(origins, svo::Device::CUDA);
@@ -158,7 +161,7 @@ void compare_coarse_cuda_to_direct(
   svo::DeviceBuffer<glm::vec3> coarse_rgb(origins.size(), svo::Device::CUDA);
   svo::DeviceBuffer<float> coarse_depth(origins.size(), svo::Device::CUDA);
   svo::DeviceBuffer<float> coarse_opacity(origins.size(), svo::Device::CUDA);
-  const svo::CoarseOccupancyGrid coarse_grid = svo::CoarseOccupancyGrid::from_octree(octree, 16);
+  const svo::CoarseOccupancyGrid coarse_grid = svo::CoarseOccupancyGrid::from_octree(octree, resolution);
   svo::DeviceCoarseOccupancyGrid device_coarse(coarse_grid);
   const svo::CoarseOccupancyDeviceView coarse_view = device_coarse.view();
   svo::RenderOptions coarse_options;
@@ -253,13 +256,14 @@ void compare_coarse_cuda_to_direct(
   }
 }
 
-void compare_intervals_to_direct(
+svo::RenderBatch compare_intervals_to_direct(
     const svo::Octree& octree,
     const std::vector<glm::vec3>& origins,
     const std::vector<glm::vec3>& directions,
     const std::vector<float>& sigma,
     const std::vector<float>& color,
-    const svo::RenderOptions& options = {}) {
+    const svo::RenderOptions& options = {},
+    std::size_t* interval_count = nullptr) {
   auto device_payload_indices =
       svo::DeviceBuffer<std::uint32_t>::from_host(octree.leaf_payload_indices(), svo::Device::CUDA);
   auto device_origins = svo::DeviceBuffer<glm::vec3>::from_host(origins, svo::Device::CUDA);
@@ -349,24 +353,26 @@ void compare_intervals_to_direct(
       sigma.size(),
       options);
 
-  const std::vector<glm::vec3> direct_rgb_host = direct_rgb.to_host();
-  const std::vector<float> direct_depth_host = direct_depth.to_host();
-  const std::vector<float> direct_opacity_host = direct_opacity.to_host();
+  svo::RenderBatch direct{direct_rgb.to_host(), direct_depth.to_host(), direct_opacity.to_host()};
   const std::vector<glm::vec3> interval_rgb_host = interval_rgb.to_host();
   const std::vector<float> interval_depth_host = interval_depth.to_host();
   const std::vector<float> interval_opacity_host = interval_opacity.to_host();
   for (std::size_t index = 0; index < origins.size(); ++index) {
-    require_vec_close(interval_rgb_host[index], direct_rgb_host[index], 2.0e-5f, "interval rgb should match direct");
-    if (std::isinf(direct_depth_host[index])) {
-      require(std::isinf(interval_depth_host[index]), "interval depth should be inf");
+    require_vec_close(interval_rgb_host[index], direct.rgb[index], 2.0e-5f, "interval rgb should match direct");
+    if (std::isinf(direct.depth[index])) {
+      require(interval_depth_host[index] == direct.depth[index], "interval depth should be inf");
     } else {
-      require_close(interval_depth_host[index], direct_depth_host[index], 2.0e-5f, "interval depth should match direct");
+      require_close(interval_depth_host[index], direct.depth[index], 2.0e-5f, "interval depth should match direct");
     }
-    require_close(interval_opacity_host[index], direct_opacity_host[index], 2.0e-5f, "interval opacity should match direct");
+    require_close(interval_opacity_host[index], direct.opacity[index], 2.0e-5f, "interval opacity should match direct");
   }
+  if (interval_count != nullptr) {
+    *interval_count = intervals.interval_count;
+  }
+  return direct;
 }
 
-void compare_interval_backward_to_direct(
+std::pair<std::vector<float>, std::vector<float>> compare_interval_backward_to_direct(
     const svo::Octree& octree,
     const std::vector<glm::vec3>& origins,
     const std::vector<glm::vec3>& directions,
@@ -486,8 +492,8 @@ void compare_interval_backward_to_direct(
       sigma.size(),
       options);
 
-  const std::vector<float> direct_sigma = direct_grad_sigma.to_host();
-  const std::vector<float> direct_color = direct_grad_color.to_host();
+  std::vector<float> direct_sigma = direct_grad_sigma.to_host();
+  std::vector<float> direct_color = direct_grad_color.to_host();
   const std::vector<float> interval_sigma = interval_grad_sigma.to_host();
   const std::vector<float> interval_color = interval_grad_color.to_host();
   for (std::size_t index = 0; index < sigma.size(); ++index) {
@@ -496,6 +502,117 @@ void compare_interval_backward_to_direct(
   for (std::size_t index = 0; index < color.size(); ++index) {
     require_close(interval_color[index], direct_color[index], 3.0e-5f, "interval backward color should match direct");
   }
+  return {std::move(direct_sigma), std::move(direct_color)};
+}
+
+svo::RenderBatch compare_layouts_and_strategies(
+    int max_depth,
+    const std::vector<glm::ivec3>& coordinates,
+    const std::vector<glm::vec3>& origins,
+    const std::vector<glm::vec3>& directions,
+    const svo::RenderOptions& options) {
+  std::vector<std::uint32_t> payloads;
+  std::vector<float> sigma;
+  std::vector<float> color;
+  for (std::size_t index = 0; index < coordinates.size(); ++index) {
+    payloads.push_back(static_cast<std::uint32_t>(index));
+    sigma.push_back(0.5f + 0.25f * static_cast<float>(index % 11));
+    color.insert(color.end(), {0.8f, 0.1f * static_cast<float>(index % 7), 0.3f});
+  }
+  const std::vector<glm::vec3> grad_rgb(origins.size(), {0.25f, -0.5f, 0.75f});
+  const std::vector<float> grad_opacity(origins.size(), 0.3f);
+  svo::BuildOptions build_options;
+  build_options.max_depth = max_depth;
+  const svo::Octree octree8 = svo::Octree::from_voxels_cpu(coordinates, payloads, build_options);
+  build_options.branching = svo::BranchingMode::Wide4;
+  const svo::Octree wide4 = svo::Octree::from_voxels_cpu(coordinates, payloads, build_options);
+
+  const auto octree_render = compare_intervals_to_direct(octree8, origins, directions, sigma, color, options);
+  const auto wide_render = compare_intervals_to_direct(wide4, origins, directions, sigma, color, options);
+  for (std::size_t ray = 0; ray < origins.size(); ++ray) {
+    const std::string context = "layout parity on ray " + std::to_string(ray);
+    require_vec_close(wide_render.rgb[ray], octree_render.rgb[ray], 2.0e-5f, context + " rgb");
+    if (std::isinf(octree_render.depth[ray])) {
+      require(wide_render.depth[ray] == octree_render.depth[ray], context + " miss depth");
+    } else {
+      require_close(wide_render.depth[ray], octree_render.depth[ray], 2.0e-5f, context + " depth");
+    }
+    require_close(wide_render.opacity[ray], octree_render.opacity[ray], 2.0e-5f, context + " opacity");
+  }
+
+  const auto [octree_sigma, octree_color] =
+      compare_interval_backward_to_direct(octree8, origins, directions, sigma, color, grad_rgb, grad_opacity, options);
+  const auto [wide_sigma, wide_color] =
+      compare_interval_backward_to_direct(wide4, origins, directions, sigma, color, grad_rgb, grad_opacity, options);
+  for (std::size_t index = 0; index < sigma.size(); ++index) {
+    require_close(wide_sigma[index], octree_sigma[index], 3.0e-5f, "layout parity for density gradient");
+  }
+  for (std::size_t index = 0; index < color.size(); ++index) {
+    require_close(wide_color[index], octree_color[index], 3.0e-5f, "layout parity for color gradient");
+  }
+  return octree_render;
+}
+
+void test_layout_and_strategy_parity_near_child_plane() {
+  // Each ray lingers on its starting side of the x=0.25 plane before crossing.
+  const std::vector<glm::vec3> origins{
+      {0.25f - 2.0e-7f, 0.01f, 0.03f}, {0.25f + 2.0e-7f, 0.01f, 0.03f}};
+  const std::vector<glm::vec3> directions{{4.0e-6f, 1.0f, 0.0f}, {-4.0e-6f, 1.0f, 0.0f}};
+  svo::RenderOptions options;
+  options.far_plane = 0.2f;
+  options.background_color = {0.02f, 0.03f, 0.04f};
+  compare_layouts_and_strategies(4, {{3, 0, 0}, {4, 0, 0}, {4, 1, 0}, {3, 2, 0}}, origins, directions, options);
+}
+
+void test_layout_and_strategy_parity_through_voxel_corner() {
+  // Sparse-random benchmark ray 26444 at seed 20260712 clips this voxel
+  // for about 6.5e-7 world units, so its opacity is small but its depth is finite.
+  const std::vector<glm::ivec3> coordinates{{28, 24, 27}};
+  const std::vector<glm::vec3> origins{{-0.349999994f, 0.33719039f, 0.31088835f}};
+  const std::vector<glm::vec3> directions{{0.986178875f, 0.0480805896f, 0.15855445f}};
+  const auto render = compare_layouts_and_strategies(6, coordinates, origins, directions, {});
+  require(render.opacity.front() > 0.0f, "corner ray should contribute opacity");
+  require_close(render.depth.front(), 0.798537f, 2.0e-6f, "corner ray depth");
+
+  svo::BuildOptions options;
+  options.max_depth = 6;
+  for (const auto mode : {svo::BranchingMode::Octree8, svo::BranchingMode::Wide4}) {
+    options.branching = mode;
+    const auto tree = svo::Octree::from_voxels_cpu(coordinates, options);
+    for (const int resolution : {16, 32, 64}) {
+      compare_coarse_cuda_to_direct(tree, origins, directions, {1.0f}, {1.0f, 0.0f, 0.0f}, resolution);
+    }
+  }
+}
+
+void test_layout_and_strategy_parity_for_oblique_rays() {
+  std::vector<glm::ivec3> coordinates;
+  for (int z = 2; z < 14; ++z) {
+    for (int y = 2; y < 14; ++y) {
+      for (int x = 2; x < 14; ++x) {
+        if ((x + 2 * y + 3 * z) % 5 < 2) {
+          coordinates.emplace_back(x, y, z);
+        }
+      }
+    }
+  }
+  std::mt19937 rng(20260712u ^ 0x7217a57du);
+  std::uniform_real_distribution<float> uv(0.05f, 0.95f);
+  std::uniform_real_distribution<float> jitter(-0.12f, 0.12f);
+  std::vector<glm::vec3> origins;
+  std::vector<glm::vec3> directions;
+  for (int ray = 0; ray < 256; ++ray) {
+    const float side = ray % 2 == 0 ? 1.0f : -1.0f;
+    const float y = uv(rng);
+    const float z = uv(rng);
+    origins.emplace_back(0.5f - side * 0.85f, y, z);
+    directions.emplace_back(side, 0.5f - y + jitter(rng), 0.5f - z + jitter(rng));
+  }
+  svo::RenderOptions options;
+  options.near_plane = 0.45f;
+  options.far_plane = 1.12f;
+  options.background_color = {0.02f, 0.03f, 0.04f};
+  compare_layouts_and_strategies(4, coordinates, origins, directions, options);
 }
 
 void test_cuda_matches_cpu_for_dense_tree() {
@@ -641,6 +758,44 @@ void test_interval_forward_matches_direct_wide4() {
   const std::vector<float> sigma{1.0f, 2.0f, 3.0f};
   const std::vector<float> color{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
   compare_intervals_to_direct(octree, origins, directions, sigma, color);
+}
+
+void test_wide_axis_aligned_ray_on_stationary_plane() {
+  svo::BuildOptions options;
+  options.max_depth = 6;
+  options.branching = svo::BranchingMode::Wide4;
+  options.root_bounds = {glm::vec3{-0.367f, -0.277f, 0.134f}, glm::vec3{1.812f, 0.071f, 2.287f}};
+  const auto tree = svo::Octree::from_voxels_cpu({{30, 3, 26}}, options);
+  const glm::vec3 origin{-0.217193663f, -0.26068753f, 1.02547646f};
+  std::size_t interval_count = 0;
+  const auto result = compare_intervals_to_direct(
+      tree, {origin}, {{1.0f, 0.0f, 0.0f}}, {200.0f}, {1.0f, 0.0f, 0.0f}, {}, &interval_count);
+  const float cell_width = (options.root_bounds[1].x - options.root_bounds[0].x) / 64.0f;
+  const float opacity = 1.0f - std::exp(-200.0f * cell_width);
+  require_close(result.opacity[0], opacity, 2.0e-5f, "stationary-plane CUDA Wide4 opacity");
+  require_vec_close(result.rgb[0], {opacity, 0.0f, 0.0f}, 2.0e-5f, "stationary-plane CUDA Wide4 RGB");
+  require_close(
+      result.depth[0], options.root_bounds[0].x + 30.5f * cell_width - origin.x,
+      2.0e-5f, "stationary-plane CUDA Wide4 depth");
+  require(interval_count == 1, "stationary-plane CUDA Wide4 ray should emit one interval");
+}
+
+void test_wide_axis_aligned_ray_below_stationary_plane() {
+  svo::BuildOptions options;
+  options.max_depth = 4;
+  options.branching = svo::BranchingMode::Wide4;
+  const auto tree = svo::Octree::from_voxels_cpu({{3, 0, 0}}, options);
+  const std::vector<glm::vec3> origins{{0.25f - 2.0e-7f, -1.0f, 0.03f}, {0.25f, -1.0f, 0.03f}};
+  const std::vector<glm::vec3> directions(2, {0.0f, 1.0f, 0.0f});
+  std::size_t interval_count = 0;
+  const auto result = compare_intervals_to_direct(
+      tree, origins, directions, {1.0f}, {1.0f, 0.0f, 0.0f}, {}, &interval_count);
+  require_close(
+      result.opacity[0], 1.0f - std::exp(-1.0f / 16.0f), 2.0e-5f, "lower-side CUDA Wide4 opacity");
+  require_close(result.depth[0], 1.0f + 0.5f / 16.0f, 2.0e-5f, "lower-side CUDA Wide4 depth");
+  require(
+      result.opacity[1] == 0.0f && std::isinf(result.depth[1]), "CUDA stationary plane should select the upper cell");
+  require(interval_count == 1, "only the lower-side CUDA Wide4 ray should emit an interval");
 }
 
 void test_interval_forward_handles_more_than_fixed_segment_cache() {
@@ -1026,12 +1181,17 @@ void test_wide_cuda_backward_single_leaf_matches_analytic_gradient() {
 }  // namespace
 
 int main() {
+  test_layout_and_strategy_parity_for_oblique_rays();
+  test_layout_and_strategy_parity_through_voxel_corner();
+  test_layout_and_strategy_parity_near_child_plane();
   test_cuda_matches_cpu_for_dense_tree();
   test_wide_cuda_matches_cpu();
   test_coarse_accelerated_render_matches_direct();
   test_cuda_matches_cpu_for_sparse_tree_and_clipping();
   test_interval_forward_matches_direct_octree8();
   test_interval_forward_matches_direct_wide4();
+  test_wide_axis_aligned_ray_on_stationary_plane();
+  test_wide_axis_aligned_ray_below_stationary_plane();
   test_interval_forward_handles_more_than_fixed_segment_cache();
   test_interval_backward_matches_direct_octree8();
   test_interval_backward_matches_direct_wide4();

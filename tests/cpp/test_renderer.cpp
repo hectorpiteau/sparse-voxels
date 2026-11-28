@@ -233,6 +233,57 @@ void test_wide_render_matches_octree8() {
   }
 }
 
+void test_wide_near_parallel_ray_keeps_starting_cell() {
+  svo::BuildOptions build_options;
+  build_options.max_depth = 4;
+  build_options.branching = svo::BranchingMode::Wide4;
+  const auto tree = svo::Octree::from_voxels_cpu({{3, 0, 0}}, build_options);
+  const glm::vec3 origin{0.25f - 2.0e-7f, 0.01f, 0.03f};
+  const glm::vec3 direction{4.0e-6f, 1.0f, 0.0f};
+  const float sigma = 1.0f;
+  const float color[] = {1.0f, 0.0f, 0.0f};
+  const auto result = svo::render_volume_cpu(tree, {origin}, {direction}, &sigma, color, 1);
+  const float crossing = (0.25f - origin.x) / direction.x;
+  const float opacity = 1.0f - std::exp(-crossing);
+  require_near(result.opacity[0], opacity, kTolerance, "near-parallel ray opacity");
+  require_vec_near(result.rgb[0], {opacity, 0.0f, 0.0f}, kTolerance, "near-parallel ray RGB");
+  require_near(result.depth[0], 0.5f * crossing, kTolerance, "near-parallel ray depth");
+}
+
+void test_wide_axis_aligned_ray_on_stationary_plane() {
+  svo::BuildOptions options;
+  options.max_depth = 6;
+  options.branching = svo::BranchingMode::Wide4;
+  options.root_bounds = {glm::vec3{-0.367f, -0.277f, 0.134f}, glm::vec3{1.812f, 0.071f, 2.287f}};
+  const auto tree = svo::Octree::from_voxels_cpu({{30, 3, 26}}, options);
+  const glm::vec3 origin{-0.217193663f, -0.26068753f, 1.02547646f};
+  const float sigma = 200.0f;
+  const float color[] = {1.0f, 0.0f, 0.0f};
+  const auto result = svo::render_volume_cpu(tree, {origin}, {{1.0f, 0.0f, 0.0f}}, &sigma, color, 1);
+  const float cell_width = (options.root_bounds[1].x - options.root_bounds[0].x) / 64.0f;
+  const float opacity = 1.0f - std::exp(-sigma * cell_width);
+  require_near(result.opacity[0], opacity, kTolerance, "stationary-plane Wide4 opacity");
+  require_vec_near(result.rgb[0], {opacity, 0.0f, 0.0f}, kTolerance, "stationary-plane Wide4 RGB");
+  require_near(
+      result.depth[0], options.root_bounds[0].x + 30.5f * cell_width - origin.x,
+      kTolerance, "stationary-plane Wide4 depth");
+}
+
+void test_wide_axis_aligned_ray_below_stationary_plane() {
+  svo::BuildOptions options;
+  options.max_depth = 4;
+  options.branching = svo::BranchingMode::Wide4;
+  const auto tree = svo::Octree::from_voxels_cpu({{3, 0, 0}}, options);
+  const std::vector<glm::vec3> origins{{0.25f - 2.0e-7f, -1.0f, 0.03f}, {0.25f, -1.0f, 0.03f}};
+  const std::vector<glm::vec3> directions(2, {0.0f, 1.0f, 0.0f});
+  const float sigma = 1.0f;
+  const float color[] = {1.0f, 0.0f, 0.0f};
+  const auto result = svo::render_volume_cpu(tree, origins, directions, &sigma, color, 1);
+  require_near(result.opacity[0], 1.0f - std::exp(-1.0f / 16.0f), kTolerance, "lower-side Wide4 opacity");
+  require_near(result.depth[0], 1.0f + 0.5f / 16.0f, kTolerance, "lower-side Wide4 depth");
+  require(result.opacity[1] == 0.0f && std::isinf(result.depth[1]), "stationary plane should select the upper cell");
+}
+
 }  // namespace
 
 int main() {
@@ -243,5 +294,8 @@ int main() {
   test_ray_batch_shape_is_preserved();
   test_invalid_inputs_fail_clearly();
   test_wide_render_matches_octree8();
+  test_wide_near_parallel_ray_keeps_starting_cell();
+  test_wide_axis_aligned_ray_on_stationary_plane();
+  test_wide_axis_aligned_ray_below_stationary_plane();
   return 0;
 }
