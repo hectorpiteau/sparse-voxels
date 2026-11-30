@@ -4,10 +4,10 @@ import struct
 
 import numpy as np
 import pytest
-from svo.brick_grid import BrickGrid
 
 from svo import Octree, save
 from svo import brick_serialization as svb
+from svo.brick_grid import BrickGrid
 from svo.convert_brick_grid import main as convert
 
 _BOUNDS = np.array([[-1, -2, -3], [1, 2, 3]], dtype=np.float32)

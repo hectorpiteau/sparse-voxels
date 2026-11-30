@@ -5,7 +5,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-
 ROOT = np.array([[0, 0, 0], [1, 1, 1]], dtype=np.float32)
 COORDS = np.array([[0, 0, 0], [4, 0, 0], [5, 0, 0]], dtype=np.int32)
 DEPTHS = np.array([1, 3, 3], dtype=np.int32)
