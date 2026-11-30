@@ -8,20 +8,19 @@ GPU lock can wrap just the CUDA phase.
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
-from hashlib import sha256
 import json
 import math
 import os
-from pathlib import Path
-from statistics import median
 import subprocess
 import sys
+from contextlib import ExitStack
+from hashlib import sha256
+from pathlib import Path
+from statistics import median
 from time import perf_counter
 from unittest.mock import patch
 
 import numpy as np
-
 
 VIEWS = (0, 13, 25, 38, 50, 63, 75, 88)
 BRICK_LAYOUTS = ("direct", "hash")
