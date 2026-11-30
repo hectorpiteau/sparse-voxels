@@ -37,6 +37,7 @@ lint = ["ruff>=0.8"]
 viz = ["matplotlib>=3.8"]
 viewer = ["pygame>=2.5"]
 torch = ["torch"]
+bricks = ["torch", "triton; sys_platform == 'linux'"]
 
 [project.urls]
 Homepage = "https://github.com/hectorpiteau/sparse-voxels"

@@ -156,3 +156,52 @@ experimental, `Octree8`-only, and requires one payload row per leaf.
 The default `growth_policy="error"` rejects rebuilds above
 `max_leaf_growth`. Use `"ranked"` to select the highest-scoring splits that fit
 the limit and defer the remaining candidates.
+
+## BrickGrid
+
+`svo.BrickGrid` stores fixed voxel topology in a packed Morton brick layout.
+Build, query, and save a grid with NumPy on CPU:
+
+```python
+import numpy as np
+import svo
+
+coords = np.array([[0, 0, 0], [2, 1, 0]], dtype=np.int32)
+grid = svo.BrickGrid.from_voxels(coords, max_depth=2, directory="direct")
+rows = grid.query(np.array([[0.125, 0.125, 0.125], [0.625, 0.375, 0.125]], dtype=np.float32))
+assert rows.tolist() == [0, 1]
+```
+
+`from_voxels` takes integer coordinates at `max_depth`.
+`from_leaf_specs(coords, depths, ...)` takes aligned cell minima on the same
+integer lattice and accepts a separate depth for each cell. The maximum depth
+range is 0 through 10. Queries use half-open cells and return `-1` for empty
+space or points outside the root. Supply `payload_indices` to share rows or
+keep gaps. Allocate payloads using `grid.num_payload_rows`, which is one past
+the highest encoded row, or zero for an empty grid.
+
+The default `directory="direct"` indexes a dense array of brick slots.
+`directory="hash"` stores occupied brick slots in a hash table, which can save
+topology memory for sparse scenes. Inspect `grid.directory` and
+`grid.topology_bytes` to compare layouts.
+
+### Convert and save a scene
+
+`BrickGrid.from_octree` preserves the source scene's root bounds and payload row
+indices. A standalone `.svb` stores the selected brick directory, topology,
+and optional named FP32 payload arrays. Each array's leading dimension must
+equal `grid.num_payload_rows`.
+
+```python
+import svo
+
+scene = svo.load("scene.svo")
+grid = svo.BrickGrid.from_octree(scene.tree, directory="hash")
+svo.save_brick_grid("scene.svb", grid, scene.payloads)
+
+loaded = svo.load_brick_grid("scene.svb")
+assert loaded.grid.directory == "hash"
+```
+
+See [PyTorch rendering](pytorch-rendering.md#brickgrid-rendering) for CUDA
+usage and [Examples](examples.md#realtime-viewer) for opening the scene.

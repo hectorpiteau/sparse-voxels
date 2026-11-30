@@ -261,10 +261,11 @@ def render_volume(
 ) -> tuple[Any, Any, Any]:
     """Render leaf sigma/color payloads along ray batches.
 
-    NumPy inputs run the CPU reference path and return NumPy arrays. CUDA Torch
-    inputs run on a CUDA-owned octree from ``tree.to("cuda")`` and return CUDA
-    Torch tensors. Torch CUDA rendering supports autograd for ``sigma`` and
-    ``color``; depth is forward-only. Shapes are ``(N, 3)`` or ``(H, W, 3)``
+    NumPy inputs run the CPU octree reference path and return NumPy arrays.
+    CUDA Torch inputs run on an octree or BrickGrid from ``tree.to("cuda")``
+    and return CUDA Torch tensors. BrickGrid supports the direct and auto
+    strategies. Torch CUDA rendering supports autograd for ``sigma`` and
+    ``color``. Depth is forward-only. Shapes are ``(N, 3)`` or ``(H, W, 3)``
     for rays, ``(P,)`` for ``sigma``, and ``(P, 3)`` for ``color``.
     """
 
@@ -272,6 +273,26 @@ def render_volume(
         raise NotImplementedError("renderer aux buffers are not exposed; backward recomputes traversal")
 
     strategy = _normalize_render_strategy(render_strategy)
+    if getattr(tree, "_svo_brick_grid", False):
+        if strategy == "intervals":
+            raise NotImplementedError("BrickGrid supports render_strategy='direct' or 'auto'; intervals require an octree")
+        if coarse_occupancy is not None:
+            raise NotImplementedError("coarse_occupancy requires an octree; BrickGrid uses its packed directory")
+        if not enable_empty_space_skipping:
+            raise NotImplementedError("BrickGrid requires empty-space skipping")
+        if tree.device == "cpu":
+            raise TypeError("BrickGrid rendering requires a CUDA owner from grid.to('cuda') and CUDA Torch tensors")
+        return tree.render(
+            origins,
+            directions,
+            sigma,
+            color,
+            near=float(near),
+            far=None if far is None else float(far),
+            background_color=background_color,
+            early_stop_transmittance=float(early_stop_transmittance),
+        )
+
     if coarse_occupancy is not None and strategy == "intervals":
         raise NotImplementedError("coarse_occupancy is only implemented for render_strategy='direct'")
     far_plane = inf if far is None else float(far)
