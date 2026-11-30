@@ -1,0 +1,68 @@
+name: BrickGrid installed wheel GPU tests
+
+on:
+  workflow_call:
+    inputs:
+      wheel_artifact:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: [self-hosted, linux, x64, cuda]
+    env:
+      TORCH_VERSION: "2.11.0"
+      TRITON_VERSION: "3.6.0"
+      TORCH_INDEX: https://download.pytorch.org/whl/cu128
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Download release distributions
+        if: inputs.wheel_artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.wheel_artifact }}
+          path: ${{ runner.temp }}/svo-release-dist
+      - name: Build a CPU wheel for pull request testing
+        if: inputs.wheel_artifact == ''
+        run: uv build --wheel --out-dir "$RUNNER_TEMP/svo-release-dist"
+      - name: Install the wheel and CUDA runtime
+        run: |
+          shopt -s nullglob
+          wheels=("$RUNNER_TEMP"/svo-release-dist/*-cp310-cp310-*.whl)
+          test "${#wheels[@]}" -eq 1
+          uv venv "$RUNNER_TEMP/svo-brick-wheel" --python 3.10
+          python_bin="$RUNNER_TEMP/svo-brick-wheel/bin/python"
+          uv pip install --python "$python_bin" "torch==$TORCH_VERSION" --index "$TORCH_INDEX"
+          uv pip install --python "$python_bin" "${wheels[0]}" "triton==$TRITON_VERSION" "pytest>=8"
+      - name: Require BrickGrid CUDA and run both layouts
+        working-directory: ${{ runner.temp }}
+        run: |
+          python_bin="$RUNNER_TEMP/svo-brick-wheel/bin/python"
+          "$python_bin" -I - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          import svo
+
+          assert Path(svo.__file__).is_relative_to(sys.prefix), svo.__file__
+          assert not svo.cuda_enabled(), "expected the CPU-built extension"
+          info = svo.build_info()
+          assert info["brick_grid_cuda_available"], info
+          assert info["torch_version"] == f'{os.environ["TORCH_VERSION"]}+cu128', info
+          assert info["triton_version"] == os.environ["TRITON_VERSION"], info
+          PY
+          "$python_bin" -I -m pytest -q \
+            "$GITHUB_WORKSPACE/tests/python/test_brick_grid_cuda.py" \
+            "$GITHUB_WORKSPACE/tests/python/test_brick_grid_contract.py"

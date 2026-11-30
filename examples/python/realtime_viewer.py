@@ -76,11 +76,13 @@ class FrameProfile:
 
 
 def cuda_unavailable_reasons(backend: Backend) -> list[str]:
+    if backend == "bricks":
+        reason = svo.build_info()["brick_grid_cuda_unavailable_reason"]
+        return [str(reason)] if reason else []
+
     reasons: list[str] = []
-    if backend == "octree" and not svo.cuda_enabled():
+    if not svo.cuda_enabled():
         reasons.append("the installed `svo` extension was built without SVO_ENABLE_CUDA=ON")
-    if backend == "bricks" and find_spec("triton") is None:
-        reasons.append("Triton is required; install the bricks extra")
     if find_spec("torch") is None:
         reasons.append("PyTorch is not installed in this virtual environment")
     if reasons:

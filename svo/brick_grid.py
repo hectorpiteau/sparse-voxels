@@ -5,27 +5,45 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 import numpy as np
 
-# Each run stores a one-based payload row above five bits for log2(cell width).
-# Directory entries are -1 for empty, -1 - run for whole cells, or a fine-brick index.
-_LOG_BITS = 5
-_LOG_MASK = (1 << _LOG_BITS) - 1
-_MAX_ROWS = np.iinfo(np.int32).max >> _LOG_BITS
-_EMPTY_ENTRY = -1
-_HASH_MULTIPLIER = 0x9E3779B1
+from ._brick_grid_layout import (
+    BRICK_BITS,
+    BUFFER_DTYPES,
+    DIRECTORIES,
+    MAX_DEPTH,
+    MORTON_SPREAD,
+)
+from ._brick_grid_layout import (
+    EMPTY_ENTRY as _EMPTY_ENTRY,
+)
+from ._brick_grid_layout import (
+    HASH_MULTIPLIER as _HASH_MULTIPLIER,
+)
+from ._brick_grid_layout import (
+    MAX_PAYLOAD_ROWS as _MAX_ROWS,
+)
+from ._brick_grid_layout import (
+    RUN_LOG_BITS as _LOG_BITS,
+)
+from ._brick_grid_layout import (
+    RUN_LOG_MASK as _LOG_MASK,
+)
+
+if TYPE_CHECKING:
+    from ._brick_grid_cuda import CudaBrickGrid
+
 _BRICK_BATCH = 4096
-_BUFFER_DTYPES = {"directory": np.int32, "masks": np.uint64, "bases": np.int32, "runs": np.int32}
 
 
 def _morton(x, y, z):
     def spread(value):
         value = np.asarray(value, dtype=np.uint32)
-        value = (value | (value << 16)) & 0x030000FF
-        value = (value | (value << 8)) & 0x0300F00F
-        value = (value | (value << 4)) & 0x030C30C3
-        return (value | (value << 2)) & 0x09249249
+        for shift, mask in MORTON_SPREAD:
+            value = (value | (value << shift)) & mask
+        return value
 
     return spread(x) | (spread(y) << 1) | (spread(z) << 2)
 
@@ -49,7 +67,7 @@ def _integer_in_range(value, name, minimum, maximum):
 
 
 def _check_directory(directory):
-    if not isinstance(directory, str) or directory not in ("direct", "hash"):
+    if not isinstance(directory, str) or directory not in DIRECTORIES:
         raise ValueError("directory must be 'direct' or 'hash'")
 
 
@@ -247,7 +265,6 @@ class BrickGrid:
     :meth:`from_octree`. Use :meth:`to` to transfer the packed topology for CUDA rendering.
     """
 
-    _svo_brick_grid = True
     device = "cpu"
 
     max_depth: int
@@ -263,7 +280,7 @@ class BrickGrid:
     @classmethod
     def from_voxels(cls, coords, *, max_depth, root_bounds=None, payload_indices=None, directory="direct"):
         """Build from occupied integer coordinates at the finest grid resolution."""
-        max_depth = _integer_in_range(max_depth, "max_depth", 0, 10)
+        max_depth = _integer_in_range(max_depth, "max_depth", 0, MAX_DEPTH)
         coords = np.asarray(coords)
         if coords.ndim != 2 or coords.shape[1] != 3:
             raise ValueError("coords must have shape (N, 3)")
@@ -279,7 +296,7 @@ class BrickGrid:
         The default bounds are the unit cube. If payload indices are omitted,
         cells refer to rows in input order. Indices may be shared or contain gaps.
         """
-        max_depth = _integer_in_range(max_depth, "max_depth", 0, 10)
+        max_depth = _integer_in_range(max_depth, "max_depth", 0, MAX_DEPTH)
         _check_directory(directory)
         bounds = _bounds_array(root_bounds)
         coords, depths = np.asarray(coords), np.asarray(depths)
@@ -308,7 +325,7 @@ class BrickGrid:
             raise ValueError("cells overlap")
         packed = ((rows[order].astype(np.int32) + 1) << _LOG_BITS) | sizes
 
-        brick_bits = min(max_depth, 3)
+        brick_bits = min(max_depth, BRICK_BITS)
         shift = 3 * brick_bits
         whole = sizes >= brick_bits
         coarse_spans = spans[whole] >> shift
@@ -335,15 +352,13 @@ class BrickGrid:
     @classmethod
     def _from_packed(cls, *, max_depth, brick_bits, root_bounds, directory, num_payload_rows, buffers):
         """Validate and own already-packed topology from storage or a device transfer."""
-        max_depth = _integer_in_range(max_depth, "max_depth", 0, 10)
-        expected_bits = min(max_depth, 3)
+        max_depth = _integer_in_range(max_depth, "max_depth", 0, MAX_DEPTH)
+        expected_bits = min(max_depth, BRICK_BITS)
         brick_bits = _integer_in_range(brick_bits, "brick_bits", expected_bits, expected_bits)
         num_payload_rows = _integer_in_range(num_payload_rows, "num_payload_rows", 0, _MAX_ROWS)
         _check_directory(directory)
         bounds = _bounds_array(root_bounds)
-        dtypes = dict(_BUFFER_DTYPES)
-        if directory == "hash":
-            dtypes["hash_keys"] = np.int32
+        dtypes = {name: dtype for name, dtype in BUFFER_DTYPES.items() if name != "hash_keys" or directory == "hash"}
         if not isinstance(buffers, Mapping) or buffers.keys() != dtypes.keys():
             raise ValueError("packed buffers must match the selected directory layout")
         arrays = {}
@@ -422,7 +437,7 @@ class BrickGrid:
             rows[fine] = (run >> _LOG_BITS) - 1
         return rows
 
-    def to(self, device):
+    def to(self, device) -> BrickGrid | CudaBrickGrid:
         """Return this host grid on CPU or upload it to a CUDA device."""
         name = str(device)
         if name == "cpu":

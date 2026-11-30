@@ -182,8 +182,13 @@ the highest encoded row, or zero for an empty grid.
 
 The default `directory="direct"` indexes a dense array of brick slots.
 `directory="hash"` stores occupied brick slots in a hash table, which can save
-topology memory for sparse scenes. Inspect `grid.directory` and
-`grid.topology_bytes` to compare layouts.
+topology memory when relatively few slots are occupied. Coarse leaves can span
+many brick slots. In that case a hash table can take more memory and time to
+build. Inspect `grid.directory` and `grid.topology_bytes` to compare layouts.
+
+`grid.to("cuda")` returns a `svo.CudaBrickGrid` with the packed topology on the
+selected device. Use it to render, inspect topology size, or transfer back to
+CPU with `owner.to("cpu")`. Point queries are available on the host grid.
 
 ### Convert and save a scene
 
@@ -202,6 +207,10 @@ svo.save_brick_grid("scene.svb", grid, scene.payloads)
 loaded = svo.load_brick_grid("scene.svb")
 assert loaded.grid.directory == "hash"
 ```
+
+`load_brick_grid` returns a `svo.LoadedBrickGrid`. Its `grid` and `payloads`
+are a host `BrickGrid` and NumPy arrays by default. With `device="cuda"` they
+are a `CudaBrickGrid` and Torch tensors on the selected device.
 
 See [PyTorch rendering](pytorch-rendering.md#brickgrid-rendering) for CUDA
 usage and [Examples](examples.md#realtime-viewer) for opening the scene.

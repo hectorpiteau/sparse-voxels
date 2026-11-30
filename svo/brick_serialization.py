@@ -19,6 +19,8 @@ from typing import TYPE_CHECKING, Any, BinaryIO, Mapping
 
 import numpy as np
 
+from ._brick_grid_layout import BRICK_BITS, BUFFER_DTYPES, DIRECTORIES, MAX_DEPTH, MAX_PAYLOAD_ROWS
+
 if TYPE_CHECKING:
     from ._brick_grid_cuda import CudaBrickGrid
     from .brick_grid import BrickGrid
@@ -29,14 +31,7 @@ _VERSION = 1
 # Magic, version, depth, brick bits, directory tag, reserved, payload rows,
 # minimum and maximum corners, five topology lengths, and payload count.
 _HEADER = struct.Struct("<8sHBBBBI6f6I")
-_DIRECTORIES = ("direct", "hash")
-_BUFFERS = (
-    ("directory", np.dtype("<i4")),
-    ("masks", np.dtype("<u8")),
-    ("bases", np.dtype("<i4")),
-    ("runs", np.dtype("<i4")),
-    ("hash_keys", np.dtype("<i4")),
-)
+_BUFFERS = tuple((name, dtype.newbyteorder("<")) for name, dtype in BUFFER_DTYPES.items())
 _FP32 = np.dtype("<f4")
 # UTF-8 name length and trailing rank, followed by the name and uint64 dimensions.
 _PAYLOAD_HEADER = struct.Struct("<HB")
@@ -44,7 +39,6 @@ _MAX_PAYLOADS = 65_535
 _MAX_NAME_BYTES = 4096
 _MAX_TRAILING_RANK = 63
 _MAX_ARRAY_ELEMENTS = np.iinfo(np.intp).max // _FP32.itemsize
-_MAX_PAYLOAD_ROWS = (1 << 26) - 1
 
 
 @dataclass(frozen=True)
@@ -70,7 +64,7 @@ def _read_array(stream: BinaryIO, dtype: np.dtype, size: int) -> np.ndarray:
 
 
 def _topology_size(depth: int, brick_bits: int, directory: str, counts: tuple[int, ...]) -> int:
-    if not 0 <= depth <= 10 or brick_bits != min(3, depth):
+    if not 0 <= depth <= MAX_DEPTH or brick_bits != min(BRICK_BITS, depth):
         raise ValueError("Brick grid file has invalid depth or brick bits")
 
     entries, masks, bases, runs, keys = counts
@@ -148,7 +142,7 @@ def save_brick_grid(
         counts.append(array.size)
 
     header = _HEADER.pack(
-        _MAGIC, _VERSION, grid.max_depth, grid.brick_bits, _DIRECTORIES.index(grid.directory), 0,
+        _MAGIC, _VERSION, grid.max_depth, grid.brick_bits, DIRECTORIES.index(grid.directory), 0,
         rows, *grid.root_bounds.ravel(), *counts, len(names),
     )
     ordered_names = sorted(names)
@@ -206,12 +200,12 @@ def load_brick_grid(path: str | Path, *, device: str = "cpu") -> LoadedBrickGrid
             raise ValueError("Brick grid file has an invalid magic number")
         if version != _VERSION:
             raise ValueError(f"Brick grid file version {version} is unsupported")
-        if reserved or tag >= len(_DIRECTORIES) or rows > _MAX_PAYLOAD_ROWS:
+        if reserved or tag >= len(DIRECTORIES) or rows > MAX_PAYLOAD_ROWS:
             raise ValueError("Brick grid file has invalid header metadata")
         bounds = np.asarray(fields[:6], dtype=np.float32).reshape(2, 3)
         if not np.isfinite(bounds).all() or not np.all(bounds[0] < bounds[1]):
             raise ValueError("Brick grid file has invalid root bounds")
-        directory = _DIRECTORIES[tag]
+        directory = DIRECTORIES[tag]
         *counts, payload_count = fields[6:]
         topology_size = _topology_size(depth, brick_bits, directory, tuple(counts))
         if payload_count > _MAX_PAYLOADS:

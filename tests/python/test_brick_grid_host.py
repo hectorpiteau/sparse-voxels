@@ -50,7 +50,6 @@ def test_packed_buffers_are_immutable_independent_and_match_the_directory(direct
     assert grid._buffers.keys() == names
     assert grid.topology_bytes == sum(array.nbytes for array in args["buffers"].values())
     assert grid.device == "cpu" and grid.to("cpu") is grid
-    assert grid._svo_brick_grid is True
     for name, array in grid._buffers.items():
         np.testing.assert_array_equal(array, args["buffers"][name])
         args["buffers"][name].fill(0)

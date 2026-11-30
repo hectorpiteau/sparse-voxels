@@ -22,7 +22,9 @@ def test_cuda_packed_round_trip(torch_cuda, directory):
         max_depth=5, directory=directory,
     )
     grid = host.to("cuda")
-    assert grid._svo_brick_grid and grid.device.startswith("cuda:")
+    from svo import CudaBrickGrid
+
+    assert isinstance(grid, CudaBrickGrid) and grid.device.startswith("cuda:")
     assert grid.directory == directory and grid.num_payload_rows == 4
     assert grid.max_depth == host.max_depth and grid.brick_bits == host.brick_bits
     assert grid.topology_bytes == host.topology_bytes
@@ -149,6 +151,53 @@ def test_cuda_stationary_point_just_below_rounded_face(torch_cuda):
     rgb, _, opacity = grid.render(origins, directions, sigma, color)
     torch.testing.assert_close(opacity, -torch.expm1(-sigma[:1] / 4))
     torch.testing.assert_close(rgb, opacity[:, None] * color[:1])
+
+
+@pytest.mark.parametrize("directory", ["direct", "hash"])
+def test_cuda_shallow_ray_stays_below_nonrepresentable_face(torch_cuda, directory):
+    from svo.brick_grid import BrickGrid
+
+    torch = torch_cuda
+    host = BrickGrid.from_voxels(
+        [[0, 0, 0], [0, 1, 0]], max_depth=1, directory=directory,
+        root_bounds=((0, 0.1, 0), (2, 0.6, 1)),
+    )
+    start_y = np.float32(0.35)
+    slope = np.float32(2e-6)
+    # Clip the ray before it reaches the exact dyadic Y face.
+    end = 0.004
+    assert host.query([[0.25, float(start_y) + end * float(slope), 0.25]]).item() == 0
+    grid = host.to("cuda")
+    origins = torch.tensor([[0.25, start_y, 0.25]], device=grid.device)
+    directions = origins.new_tensor([[1, slope, 0]])
+    sigma = origins.new_tensor([250, 250])
+    color = origins.new_tensor([[1, 0, 0], [0, 1, 0]])
+    rgb, _, opacity = grid.render(origins, directions, sigma, color, far=end)
+    torch.testing.assert_close(opacity, sigma.new_tensor([-np.expm1(-1)]))
+    torch.testing.assert_close(rgb, opacity[:, None] * color[:1])
+
+
+@pytest.mark.parametrize("directory", ["direct", "hash"])
+@pytest.mark.parametrize("densities", [(0.008, 0.01), (0.04, 0.02)])
+def test_cuda_density_gradient_preserves_faint_background(torch_cuda, directory, densities):
+    from svo.brick_grid import BrickGrid
+
+    torch = torch_cuda
+    grid = BrickGrid.from_voxels(
+        [[0, 0, 0], [1, 0, 0]], max_depth=1, directory=directory,
+        root_bounds=((0, 0, 0), (2000, 1, 1)),
+    ).to("cuda")
+    origins = torch.tensor([[0., 0.25, 0.25]], device=grid.device)
+    directions = origins.new_tensor([[1, 0, 0]])
+    sigma = origins.new_tensor(densities).requires_grad_()
+    color = origins.new_tensor([[1, 0, 0], [0, 0, 0]])
+    rgb, _, _ = grid.render(
+        origins, directions, sigma, color,
+        background_color=(1, 0, 0), early_stop_transmittance=0,
+    )
+    (grad_sigma,) = torch.autograd.grad(rgb[0, 0], (sigma,))
+    expected = -1000 * torch.exp(-1000 * sigma.detach().double().sum())
+    torch.testing.assert_close(grad_sigma[1].double(), expected, rtol=1e-5, atol=0)
 
 
 def test_cuda_crosses_faces_with_collapsed_fp32_times(torch_cuda):

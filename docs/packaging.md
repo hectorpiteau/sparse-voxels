@@ -60,12 +60,19 @@ Pull requests run:
 - CPU CMake tests.
 - Wheel/sdist build and package smoke.
 
-CUDA CI is optional and uses a self-hosted runner labeled `self-hosted`, `linux`,
-`x64`, and `cuda`.
+Pull requests labeled `gpu-ci` run the native Octree CUDA tests and a
+BrickGrid forward/backward test from an installed CPU wheel. Both jobs use
+the self-hosted labels `linux`, `x64`, and `cuda`.
+
+The publish workflow builds an sdist first, then uses cibuildwheel and
+auditwheel to produce `manylinux` x86_64 wheels for CPython 3.10–3.12.
+Each repaired wheel runs the installed CPU smoke in a clean environment.
+The CPython 3.10 release wheel also runs both BrickGrid layouts on the GPU
+runner with the [tested CUDA runtime](installation.md#install-an-existing-wheel).
 
 Publishing uses PyPI Trusted Publishing through GitHub Actions environments:
 
-- `testpypi` for manual TestPyPI publishing.
+- `testpypi` for manual TestPyPI publishing. Supply an unused `X.Y.Z.devN` version.
 - `pypi` for tag-based PyPI publishing.
 
 ## Release Checklist

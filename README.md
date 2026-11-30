@@ -162,7 +162,7 @@ Render a sparse sphere with sinusoidal color payloads:
 ./.venv/bin/python examples/python/forward_render.py --device auto --output docs/assets/forward_render.png
 ```
 
-![Forward render of a colored sparse sphere](docs/assets/forward_render.png)
+![Forward render of a colored sparse sphere](https://raw.githubusercontent.com/hectorpiteau/sparse-voxels/main/docs/assets/forward_render.png)
 
 Open the lightweight real-time viewer:
 

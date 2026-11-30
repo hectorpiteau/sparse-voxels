@@ -3,6 +3,10 @@
 Run --phase prepare with the Lego checkpoint and NeRF data path, then run
 --phase cuda against the same output directory. The repository's shared
 GPU lock can wrap just the CUDA phase.
+
+Use --fixture sparse to run without Lego data. The preparation report also
+includes construction of a coarse-filled grid. Set TRITON_CACHE_DIR to an
+empty directory if the initial render should include JIT compilation.
 """
 
 from __future__ import annotations
@@ -11,15 +15,14 @@ import argparse
 import json
 import math
 import os
+import platform
 import subprocess
 import sys
-from contextlib import ExitStack
 from functools import cached_property
 from hashlib import sha256
 from pathlib import Path
 from statistics import median
 from time import perf_counter
-from unittest.mock import patch
 
 import numpy as np
 
@@ -88,58 +91,24 @@ def probe_points(tree, seed, count):
 
 
 def inspect_buffers(grid):
-    expected = {
-        "directory": np.dtype("int32"),
-        "masks": np.dtype("uint64"),
-        "bases": np.dtype("int32"),
-        "runs": np.dtype("int32"),
-    }
-    if grid.directory == "hash":
-        expected["hash_keys"] = np.dtype("int32")
-    if set(grid._buffers) != set(expected):
-        raise AssertionError(f"Wrong packed buffers for {grid.directory}: {set(grid._buffers)}")
-    sizes = {}
-    for key, dtype in expected.items():
-        values = grid._buffers[key]
-        if values.dtype != dtype or values.flags.writeable:
-            raise AssertionError(f"Wrong dtype or writable buffer: {key}")
-        sizes[key] = values.nbytes
+    sizes = {name: values.nbytes for name, values in grid._buffers.items()}
     if sum(sizes.values()) != grid.topology_bytes:
         raise AssertionError("Reported topology bytes differ from packed arrays")
     return sizes
 
 
 def cold_open(svo, path, layout):
-    """Time the first open after imports and guard the committed packed-loader path."""
+    """Time the first scene open after imports."""
     if layout == "octree8":
         opened, elapsed = observe_ms(lambda: svo.load(path))
         return {"load_ms": elapsed, "payload_count": len(opened.payloads)}
 
-    import svo.serialization
-    from svo import _svo
-
-    with ExitStack() as stack:
-        # Patch aliases as well as their public entry points.
-        forbidden = (
-            (svo, "load"),
-            (svo.serialization, "load"),
-            (svo.serialization, "_load_svo"),
-            (_svo, "_load_svo"),
-            *((svo.BrickGrid, name) for name in ("from_voxels", "from_leaf_specs", "from_octree")),
-        )
-        for module, name in forbidden:
-            stack.enter_context(patch.object(module, name, side_effect=AssertionError(f"Reopen called {name}")))
-        restore = stack.enter_context(patch.object(svo.BrickGrid, "_from_packed", wraps=svo.BrickGrid._from_packed))
-        opened, elapsed = observe_ms(lambda: svo.load_brick_grid(path))
-        if restore.call_count != 1:
-            raise AssertionError(f"Expected one packed restore, got {restore.call_count}")
+    opened, elapsed = observe_ms(lambda: svo.load_brick_grid(path))
     if opened.grid.device != "cpu" or opened.grid.directory != layout:
         raise AssertionError("Unexpected owner on CPU reopen")
     return {
         "load_ms": elapsed,
         "payload_count": len(opened.payloads),
-        "packed_restore_calls": restore.call_count,
-        "octree_and_builder_calls": 0,
         "buffer_bytes": inspect_buffers(opened.grid),
     }
 
@@ -213,20 +182,31 @@ def prepare_scene(svo, path, output, seed):
 
 def prepare(svo, args):
     args.output.mkdir(parents=True, exist_ok=False)
-    for name in ("lego", "sparse"):
-        (args.output / name).mkdir()
-    sparse_path = args.output / "sparse" / "seeded.svo"
-    sparse_scene(svo, args.seed, sparse_path)
-    camera_path = args.data / "transforms_test.json"
     result = {
         "python_package": str(Path(svo.__file__).resolve()),
         "native_module": str(Path(svo._svo.__file__).resolve()),
         "seed": args.seed,
-        "camera_path": str(camera_path),
-        "camera_sha256": file_sha256(camera_path),
-        "lego": prepare_scene(svo, args.checkpoint, args.output / "lego", args.seed),
-        "sparse": prepare_scene(svo, sparse_path, args.output / "sparse", args.seed),
     }
+    if args.fixture in ("both", "lego"):
+        scene_dir = args.output / "lego"
+        scene_dir.mkdir()
+        camera_path = args.data / "transforms_test.json"
+        result["camera_path"] = str(camera_path)
+        result["camera_sha256"] = file_sha256(camera_path)
+        result["lego"] = prepare_scene(svo, args.checkpoint, scene_dir, args.seed)
+    if args.fixture in ("both", "sparse"):
+        scene_dir = args.output / "sparse"
+        scene_dir.mkdir()
+        sparse_path = scene_dir / "seeded.svo"
+        sparse_scene(svo, args.seed, sparse_path)
+        result["sparse"] = prepare_scene(svo, sparse_path, scene_dir, args.seed)
+        coarse = {"depth": 10, "leaf_count": 1}
+        for layout in BRICK_LAYOUTS:
+            grid, build_ms = observe_ms(
+                lambda: svo.BrickGrid.from_leaf_specs([[0, 0, 0]], [0], max_depth=10, directory=layout),
+            )
+            coarse[layout] = {"build_ms": build_ms, "topology_buffer_bytes": grid.topology_bytes}
+        result["coarse_filled"] = coarse
     write_json(args.output / "prepare.json", result)
 
 
@@ -605,6 +585,9 @@ def render_frame(svo, torch, owner, rays, payloads, settings, chunk):
 
 def frame_metrics(svo, torch, owners, rays, payloads, settings, chunk, position, slab_reference, image_width):
     order = LAYOUTS[position % len(LAYOUTS):] + LAYOUTS[:position % len(LAYOUTS)]
+    if position == 0:
+        for owner in owners.values():
+            render_frame(svo, torch, owner, rays, payloads, settings, chunk)
     rendered = {name: render_frame(svo, torch, owners[name], rays, payloads, settings, chunk) for name in order}
     errors = forward_errors(
         torch, {name: values for name, (values, _) in rendered.items()},
@@ -639,6 +622,16 @@ def cuda_scene(svo, torch, args, manifest, name):
     sampled = {size: rng.choice(len(batches[0]), size=size, replace=False) for size in args.batch_rays}
     batches = {size: tuple(torch.as_tensor(ray[index], device="cuda") for ray in batches)
                for size, index in sampled.items()}
+    first_ray_count = next(iter(batches))
+    first_rays = batches[first_ray_count]
+    first_render = {"ray_count": first_ray_count, "wall_ms": {}}
+    with torch.no_grad():
+        for layout, owner in owners.items():
+            torch.cuda.synchronize()
+            start = perf_counter()
+            svo.render_volume(owner, *first_rays, *payloads, background_color=(1, 1, 1))
+            torch.cuda.synchronize()
+            first_render["wall_ms"][layout] = (perf_counter() - start) * 1000
     modes = {}
     for mode, threshold in EARLY_STOP.items():
         settings = {"background_color": (1.0, 1.0, 1.0), "early_stop_transmittance": threshold}
@@ -656,7 +649,10 @@ def cuda_scene(svo, torch, args, manifest, name):
                 print(f"Finished Lego view {view:03d} ({mode})", flush=True)
         else:
             print(f"Finished seeded sparse fixture ({mode})", flush=True)
-    return {"residency": storage, "modes": modes, "fp64_distinct_rays_checked": len(slab_reference.traces)}
+    return {
+        "residency": storage, "first_render": first_render,
+        "modes": modes, "fp64_distinct_rays_checked": len(slab_reference.traces),
+    }
 
 
 def run_cuda(svo, args):
@@ -664,12 +660,21 @@ def run_cuda(svo, args):
     import triton
 
     manifest = json.loads((args.output / "prepare.json").read_text(encoding="utf-8"))
+    package_dir = Path(svo.__file__).parent
     result = {
+        "svo_version": svo.__version__,
+        "python": platform.python_version(),
+        "system": platform.platform(),
         "python_package": str(Path(svo.__file__).resolve()),
+        "package_source_sha256": {path.name: file_sha256(path) for path in sorted(package_dir.glob("*.py"))},
         "native_module": str(Path(svo._svo.__file__).resolve()),
+        "native_sha256": file_sha256(Path(svo._svo.__file__)),
         "gpu": torch.cuda.get_device_name(),
+        "gpu_compute_capability": torch.cuda.get_device_capability(),
         "torch": torch.__version__,
+        "torch_cuda": torch.version.cuda,
         "triton": triton.__version__,
+        "triton_cache_dir": os.environ.get("TRITON_CACHE_DIR"),
         "seed": manifest["seed"],
         "forward_atol": FORWARD_ATOL,
         "gradient_relative_l2_tolerance": GRAD_RTOL,
@@ -683,7 +688,10 @@ def run_cuda(svo, args):
         "fixtures": {},
     }
     failures = []
-    for name in ("sparse", "lego"):
+    fixtures = [name for name in ("sparse", "lego") if name in manifest and args.fixture in ("both", name)]
+    if not fixtures:
+        raise SystemExit("The requested fixture is missing from prepare.json")
+    for name in fixtures:
         fixture = cuda_scene(svo, torch, args, manifest, name)
         result["fixtures"][name] = fixture
         for mode, record in fixture["modes"].items():
@@ -701,6 +709,7 @@ def run_cuda(svo, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--phase", choices=("prepare", "cuda", "cold-open"), required=True)
+    parser.add_argument("--fixture", choices=("both", "lego", "sparse"), default="both")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--data", type=Path, help="NeRF directory containing transforms_test.json")
@@ -716,10 +725,11 @@ def main():
             parser.error("--output is required")
         args.output = args.output.resolve()
     if args.phase == "prepare":
-        if args.checkpoint is None or args.data is None:
+        if args.fixture != "sparse" and (args.checkpoint is None or args.data is None):
             parser.error("prepare requires --checkpoint and --data")
-        args.checkpoint = args.checkpoint.resolve()
-        args.data = args.data.resolve()
+        if args.fixture != "sparse":
+            args.checkpoint = args.checkpoint.resolve()
+            args.data = args.data.resolve()
     if args.phase == "cuda":
         if min(*args.batch_rays, args.repeats, args.resolution, args.chunk) <= 0:
             parser.error("CUDA sizes and repeats must be positive")

@@ -12,6 +12,10 @@ env:
   UV_CACHE_DIR: /tmp/uv-cache
 
 jobs:
+  brick-wheel:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'gpu-ci')
+    uses: ./.github/workflows/brick-wheel-gpu.yml
+
   cuda-tests:
     name: CUDA tests
     if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'gpu-ci')
@@ -39,7 +43,7 @@ jobs:
       - name: Create Python environment
         run: uv venv .venv --python 3.10
       - name: Install CUDA-enabled editable package
-        run: uv pip install --python .venv/bin/python --reinstall --no-cache -e . -C cmake.define.SVO_ENABLE_CUDA=ON
+        run: uv pip install --python .venv/bin/python --reinstall --no-cache -e '.[test]' -C cmake.define.SVO_ENABLE_CUDA=ON
       - name: Run Python tests
         run: ./.venv/bin/python -m pytest tests/python -q
       - name: Upload CTest logs

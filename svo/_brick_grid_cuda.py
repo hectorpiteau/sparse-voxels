@@ -3,23 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import cached_property
 from math import inf, isfinite
 from types import MappingProxyType
-from typing import TYPE_CHECKING, ClassVar, Mapping
+from typing import TYPE_CHECKING, Mapping
 
 import numpy as np
 
+from .brick_grid import BrickGrid
+
 if TYPE_CHECKING:
     import torch
-
-    from .brick_grid import BrickGrid
 
 
 @dataclass(frozen=True, eq=False)
 class CudaBrickGrid:
     """Own one packed BrickGrid directory and its run data on a CUDA device."""
-
-    _svo_brick_grid: ClassVar[bool] = True
 
     max_depth: int
     brick_bits: int
@@ -27,6 +26,19 @@ class CudaBrickGrid:
     directory: str
     num_payload_rows: int
     _buffers: Mapping[str, torch.Tensor]
+
+    @cached_property
+    def _axis_parameters(self):
+        """Return per-axis lower bounds, upper bounds, spacing, and FP32 exactness."""
+        resolution = 1 << self.max_depth
+        indices = np.arange(resolution + 1, dtype=np.float64)
+        axes = []
+        for lo, hi in self.root_bounds.T.tolist():
+            scale = (hi - lo) / resolution
+            faces = lo + indices * scale
+            exact = resolution == 1 or (np.float32(scale) == scale and np.array_equal(faces, faces.astype(np.float32)))
+            axes.append((lo, hi, scale, bool(exact)))
+        return tuple(zip(*axes, strict=True))
 
     @classmethod
     def from_grid(cls, grid: BrickGrid, device) -> CudaBrickGrid:
@@ -36,7 +48,7 @@ class CudaBrickGrid:
         target = torch.device(device)
         if target.type != "cuda":
             raise ValueError("CudaBrickGrid requires a CUDA device")
-        if not getattr(grid, "_svo_brick_grid", False) or grid.device != "cpu":
+        if not isinstance(grid, BrickGrid):
             raise TypeError("from_grid requires a CPU BrickGrid")
         if not torch.cuda.is_available():
             raise RuntimeError("CudaBrickGrid requires PyTorch with an available CUDA device")
@@ -62,8 +74,6 @@ class CudaBrickGrid:
 
         target = torch.device(device)
         if target.type == "cpu":
-            from .brick_grid import BrickGrid
-
             return BrickGrid._from_packed(
                 max_depth=self.max_depth, brick_bits=self.brick_bits,
                 root_bounds=self.root_bounds, directory=self.directory,

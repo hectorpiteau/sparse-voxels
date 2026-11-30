@@ -84,6 +84,8 @@ Use `.svb` for a standalone brick grid. Version 1 uses little-endian binary
 storage for the root bounds, depth, one selected directory, packed run
 buffers, and optional named FP32 payloads. Opening the file validates the
 packed topology before any requested CUDA upload.
+The reader checks the format version. Layout changes require a new format
+version. The v1 byte layout is preserved by internal refactors.
 
 ```bash
 python -m svo.convert_brick_grid model.svo model.svb --directory direct

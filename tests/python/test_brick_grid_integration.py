@@ -13,17 +13,15 @@ import pytest
 import svo
 
 
-class BrickOwner:
-    _svo_brick_grid = True
-
-    def __init__(self, device: str) -> None:
-        self.device = device
-        self.render = Mock(return_value=(object(), object(), object()))
+def mock_cuda_owner():
+    owner = Mock(spec=svo.CudaBrickGrid)
+    owner.render.return_value = (object(), object(), object())
+    return owner
 
 
 @pytest.mark.parametrize("strategy", ["direct", "auto"])
 def test_brick_render_forwards_to_cuda_owner(strategy):
-    owner = BrickOwner("cuda:1")
+    owner = mock_cuda_owner()
     inputs = tuple(object() for _ in range(4))
     options = dict(near=0.25, far=2.0, background_color=(0.1, 0.2, 0.3), early_stop_transmittance=0.0)
 
@@ -33,10 +31,13 @@ def test_brick_render_forwards_to_cuda_owner(strategy):
 
 def test_volume_renderer_wraps_brick_owner():
     torch = pytest.importorskip("torch")
-    owner = BrickOwner("cuda")
+    from svo.rendering import VolumeRenderer
+
+    owner = mock_cuda_owner()
     inputs = tuple(object() for _ in range(4))
 
     module = svo.VolumeRenderer(owner, render_strategy="auto")
+    assert type(module) is VolumeRenderer
     assert isinstance(module, torch.nn.Module)
     assert module(*inputs) is owner.render.return_value
     owner.render.assert_called_once_with(
@@ -53,17 +54,16 @@ def test_volume_renderer_wraps_brick_owner():
     ],
 )
 def test_brick_render_rejects_unsupported_options(options, message):
-    owner = BrickOwner("cuda")
+    owner = mock_cuda_owner()
     with pytest.raises(NotImplementedError, match=message):
         svo.render_volume(owner, None, None, None, None, **options)
     owner.render.assert_not_called()
 
 
 def test_host_grid_render_requests_cuda_owner():
-    owner = BrickOwner("cpu")
+    owner = svo.BrickGrid.from_voxels([[0, 0, 0]], max_depth=0)
     with pytest.raises(TypeError, match=r"grid.to\('cuda'\)"):
         svo.render_volume(owner, None, None, None, None)
-    owner.render.assert_not_called()
 
 
 @pytest.fixture
@@ -87,7 +87,7 @@ def test_viewer_defaults_to_octree_and_renders_cpu(viewer):
 
 def test_viewer_standalone_brick_scenes_require_opt_in(viewer, monkeypatch, tmp_path):
     path = tmp_path / "scene.svb"
-    grid = BrickOwner("cpu")
+    grid = svo.BrickGrid.from_voxels([[0, 0, 0]], max_depth=0)
     payloads = {"sigma": np.ones(1, np.float32), "color": np.ones((1, 3), np.float32)}
     load = Mock(return_value=SimpleNamespace(grid=grid, payloads=payloads))
     monkeypatch.setattr(svo, "load_brick_grid", load)

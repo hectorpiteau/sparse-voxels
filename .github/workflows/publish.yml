@@ -2,6 +2,11 @@ name: Publish
 
 on:
   workflow_dispatch:
+    inputs:
+      test_version:
+        description: "Unused TestPyPI version, for example 0.2.1.dev1"
+        type: string
+        required: true
   push:
     tags:
       - "v*"
@@ -26,19 +31,46 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - name: Build wheel and sdist
-        run: uv build
+      - name: Build source distribution
+        id: sdist
+        env:
+          TEST_VERSION: ${{ inputs.test_version }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ ! "$TEST_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+$ ]]; then
+              echo "TestPyPI needs an unused X.Y.Z.devN version"
+              exit 1
+            fi
+            export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SPARSE_VOXEL_OCTREE="$TEST_VERSION"
+          fi
+          uv build --sdist
+          shopt -s nullglob
+          archives=(dist/*.tar.gz)
+          test "${#archives[@]}" -eq 1
+          echo "path=${archives[0]}" >> "$GITHUB_OUTPUT"
+      - name: Build and smoke-test manylinux wheels
+        uses: pypa/cibuildwheel@v4.3.5
+        with:
+          package-dir: ${{ steps.sdist.outputs.path }}
+          output-dir: dist
       - name: Check package artifacts
-        run: uv run python scripts/check_package.py
+        run: python scripts/check_package.py --skip-install --for-pypi
       - name: Upload distributions
         uses: actions/upload-artifact@v4
         with:
           name: sparse-voxels-dist
           path: dist/*
+          if-no-files-found: error
+
+  verify-brick-wheel:
+    needs: build
+    uses: ./.github/workflows/brick-wheel-gpu.yml
+    with:
+      wheel_artifact: sparse-voxels-dist
 
   publish-testpypi:
     name: Publish to TestPyPI
-    needs: build
+    needs: verify-brick-wheel
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment: testpypi
@@ -58,7 +90,7 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: build
+    needs: verify-brick-wheel
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: pypi

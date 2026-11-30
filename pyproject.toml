@@ -37,7 +37,10 @@ lint = ["ruff>=0.8"]
 viz = ["matplotlib>=3.8"]
 viewer = ["pygame>=2.5"]
 torch = ["torch"]
-bricks = ["torch", "triton; sys_platform == 'linux'"]
+bricks = [
+  "torch>=2.11,<2.12; sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "triton>=3.6,<3.7; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
 
 [project.urls]
 Homepage = "https://github.com/hectorpiteau/sparse-voxels"
@@ -79,6 +82,14 @@ provider = "scikit_build_core.metadata.setuptools_scm"
 
 [tool.setuptools_scm]
 fallback_version = "0.1.0"
+
+[tool.cibuildwheel]
+build = "cp310-manylinux_x86_64 cp311-manylinux_x86_64 cp312-manylinux_x86_64"
+test-sources = ["scripts/check_package.py"]
+test-command = "python -I scripts/check_package.py --installed"
+
+[tool.cibuildwheel.linux]
+manylinux-x86_64-image = "manylinux_2_28"
 
 [tool.ruff]
 target-version = "py310"
