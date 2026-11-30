@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 from contextlib import ExitStack
+from functools import cached_property
 from hashlib import sha256
 from pathlib import Path
 from statistics import median
@@ -30,6 +31,8 @@ OUTPUTS = ("rgb", "depth", "opacity")
 EARLY_STOP = {"normal": 1e-4, "parity": 0.0}
 FORWARD_ATOL = {"rgb": 1e-4, "depth": 1e-3, "opacity": 1e-4}
 GRAD_RTOL = 1e-4
+MAX_DEPTH_DISAGREEMENTS_PER_COMPARISON = 2
+MAX_DEPTH_RAYS_PER_FIXTURE = 4
 
 
 def write_json(path, data):
@@ -325,14 +328,197 @@ def error_stats(torch, tested, control, *, allow_misses=False):
     }
 
 
-def forward_error(torch, result, control):
-    return {name: error_stats(torch, actual, expected, allow_misses=name == "depth")
-            for name, actual, expected in zip(OUTPUTS, result, control, strict=True)}
+class SlabDepthReference:
+    """Independently integrate source leaves for a bounded set of FP32 rays."""
+
+    def __init__(self, tree, sigma):
+        self.tree = tree
+        self.sigma = sigma
+        self.traces = {}
+
+    @cached_property
+    def leaf_boxes(self):
+        coords, depths, rows = self.tree.leaf_specs
+        lower, upper = np.asarray(self.tree.root_bounds, dtype=np.float64)
+        scale = (upper - lower) / (1 << self.tree.max_depth)
+        widths = (1 << (self.tree.max_depth - depths))[:, None]
+        low = lower + coords * scale
+        high = lower + (coords + widths) * scale
+        return coords, depths, rows, low, high
+
+    def trace(self, origin, direction, settings):
+        ray = (origin, direction)
+        if ray not in self.traces:
+            if len(self.traces) >= MAX_DEPTH_RAYS_PER_FIXTURE:
+                return None
+            self.traces[ray] = {}
+        near = settings.get("near", 0.0)
+        far = settings.get("far")
+        stop = settings["early_stop_transmittance"]
+        limits = (near, math.inf if far is None else far, stop)
+        traces = self.traces[ray]
+        if limits not in traces:
+            traces[limits] = self.integrate(origin, direction, *limits)
+        return traces[limits]
+
+    def integrate(self, origin, direction, near, far, stop):
+        coords, depths, rows, low, high = self.leaf_boxes
+        enter = np.full(len(rows), near, dtype=np.float64)
+        leave = np.full(len(rows), far, dtype=np.float64)
+        valid = np.ones(len(rows), dtype=bool)
+        for axis, (position, velocity) in enumerate(zip(origin, direction, strict=True)):
+            if velocity == 0:
+                valid &= (low[:, axis] <= position) & (position < high[:, axis])
+                continue
+            a = (low[:, axis] - position) / velocity
+            b = (high[:, axis] - position) / velocity
+            np.maximum(enter, np.minimum(a, b), out=enter)
+            np.minimum(leave, np.maximum(a, b), out=leave)
+        hits = np.flatnonzero(valid & (leave > enter))
+        transmittance = 1.0
+        intervals, weighted_depths = [], []
+        for index in hits[np.argsort(enter[hits])]:
+            start, end = float(enter[index]), float(leave[index])
+            row = int(rows[index])
+            density = max(0.0, float(self.sigma[row]))
+            thickness = density * (end - start)
+            weight = transmittance * -math.expm1(-thickness)
+            if weight > 0:
+                weighted_depths.append(weight * (start + 0.5 * (end - start)))
+                intervals.append({
+                    "coords": coords[index].tolist(),
+                    "leaf_depth": int(depths[index]),
+                    "payload_row": row,
+                    "density": density,
+                    "t_enter": start,
+                    "t_exit": end,
+                    "opacity_weight": weight,
+                })
+            transmittance *= math.exp(-thickness)
+            if transmittance <= stop:
+                break
+        opacity = math.fsum(interval["opacity_weight"] for interval in intervals)
+        return {
+            "depth": math.fsum(weighted_depths) / opacity if opacity else None,
+            "opacity": opacity,
+            "contributing_intervals": intervals,
+        }
 
 
 def forward_passes(errors):
-    return all(stats["nonfinite_mismatch"] == 0 and stats["max_abs"] <= FORWARD_ATOL[name]
-               for name, stats in errors.items())
+    return all(
+        stats.get("unresolved_nonfinite_mismatch", stats["nonfinite_mismatch"]) == 0
+        and stats["max_abs"] <= FORWARD_ATOL[name]
+        and stats.get("fp64_slab_adjudication", {}).get("status", "resolved") == "resolved"
+        for name, stats in errors.items()
+    )
+
+
+def ray_observation(outputs, index):
+    return tuple(outputs[component][index].item() for component in (1, 2))
+
+
+def observation_json(observation):
+    return {name: value if math.isfinite(value) else str(value)
+            for name, value in zip(("depth", "opacity"), observation, strict=True)}
+
+
+def assess_depth(brick, native, expected):
+    brick_d, brick_a = brick
+    native_d, native_a = native
+    if expected is None:
+        return "fixture_limit_exceeded", {}
+    if expected["depth"] is None:
+        if brick_d == math.inf and brick_a == 0:
+            return "verified_miss", {}
+        return "brick_hit_without_fp64_hit", {}
+    if brick_d == math.inf:
+        return "brick_missed_fp64_hit", {}
+    if not math.isfinite(brick_d) or not 0 < brick_a <= 1:
+        return "brick_depth_and_opacity_inconsistent", {}
+    errors = {
+        "brick_depth_abs_error": abs(brick_d - expected["depth"]),
+        "brick_opacity_abs_error": abs(brick_a - expected["opacity"]),
+    }
+    if errors["brick_depth_abs_error"] > FORWARD_ATOL["depth"]:
+        return "brick_depth_outside_tolerance", errors
+    if errors["brick_opacity_abs_error"] > FORWARD_ATOL["opacity"]:
+        return "brick_opacity_outside_tolerance", errors
+    if native_d == math.inf:
+        if native_a != 0:
+            return "octree_depth_and_opacity_inconsistent", errors
+        if expected["opacity"] > FORWARD_ATOL["opacity"]:
+            return "fp64_hit_exceeds_faint_opacity_tolerance", errors
+        return "verified_faint_hit", errors
+    return "verified_hit", errors
+
+
+def adjudicate_depth(torch, rendered, errors, rays, settings, reference, image_width):
+    control = rendered["octree8"]
+    native_depth = control[1]
+    layouts = [name for name in BRICK_LAYOUTS if name in rendered]
+    if not any(errors[name]["depth"]["nonfinite_mismatch"] for name in layouts):
+        return
+    native_finite, native_miss = native_depth.isfinite(), native_depth.isposinf()
+    candidate = torch.zeros_like(native_depth, dtype=torch.bool)
+    for name in layouts:
+        brick_depth = rendered[name][1]
+        candidate |= (brick_depth.isfinite() & native_miss) | (native_finite & brick_depth.isposinf())
+
+    candidate_count = candidate.count_nonzero().item()
+    if candidate_count > MAX_DEPTH_DISAGREEMENTS_PER_COMPARISON:
+        for name in layouts:
+            errors[name]["depth"]["fp64_slab_adjudication"] = {
+                "status": "comparison_limit_exceeded", "candidate_count": candidate_count, "cases": [],
+            }
+        return
+
+    # Check each BrickGrid layout for every candidate. A layout agreeing with the
+    # Octree8 miss can still have missed an independently verified hit.
+    traces = []
+    for index in candidate.nonzero().flatten().tolist():
+        origin, direction = (tuple(ray[index].tolist()) for ray in rays)
+        ray = {
+            "ray_index": index,
+            "ray_origin": origin,
+            "ray_direction": direction,
+            "octree8": observation_json(ray_observation(control, index)),
+            "fp64": reference.trace(origin, direction, settings),
+        }
+        if image_width is not None:
+            ray["pixel_yx"] = divmod(index, image_width)
+        traces.append(ray)
+
+    for name in layouts:
+        depth_error = errors[name]["depth"]
+        unresolved = depth_error["nonfinite_mismatch"]
+        cases = []
+        for ray in traces:
+            index = ray["ray_index"]
+            brick = ray_observation(rendered[name], index)
+            status, deviations = assess_depth(brick, ray_observation(control, index), ray["fp64"])
+            if status == "verified_faint_hit":
+                unresolved -= 1
+            cases.append({**ray, "brick": observation_json(brick), "status": status, **deviations})
+        verified = {"verified_faint_hit", "verified_hit", "verified_miss"}
+        passed = unresolved == 0 and all(case["status"] in verified for case in cases)
+        depth_error["unresolved_nonfinite_mismatch"] = unresolved
+        depth_error["fp64_slab_adjudication"] = {
+            "status": "resolved" if passed else "unresolved",
+            "candidate_count": candidate_count,
+            "cases": cases,
+        }
+
+
+def forward_errors(torch, rendered, rays, settings, reference, *, image_width=None):
+    control = rendered["octree8"]
+    errors = {
+        name: {key: error_stats(torch, actual, expected, allow_misses=key == "depth")
+               for key, actual, expected in zip(OUTPUTS, values, control, strict=True)}
+        for name, values in rendered.items()
+    }
+    adjudicate_depth(torch, rendered, errors, rays, settings, reference, image_width)
+    return errors
 
 
 def measure(torch, callback, repeats):
@@ -360,7 +546,7 @@ def measure(torch, callback, repeats):
     }
 
 
-def batch_metrics(svo, torch, owners, rays, payloads, settings, seed, repeats):
+def batch_metrics(svo, torch, owners, rays, payloads, settings, seed, repeats, slab_reference):
     generator = torch.Generator(device="cuda").manual_seed(seed)
     upstream_rgb = torch.rand((len(rays[0]), 3), generator=generator, device="cuda") - 0.5
     upstream_opacity = torch.rand(len(rays[0]), generator=generator, device="cuda") - 0.5
@@ -375,25 +561,34 @@ def batch_metrics(svo, torch, owners, rays, payloads, settings, seed, repeats):
     reference, reference_grads = forward_backward(owners["octree8"])
     if not all(torch.count_nonzero(grad).item() for grad in reference_grads):
         raise AssertionError("The control batch missed all sigma or color gradient contributions")
-    result = {}
+    outputs, train_outputs, gradients = {}, {}, {}
     for name, owner in owners.items():
         with torch.no_grad():
-            outputs = svo.render_volume(owner, *rays, *payloads, **settings)
-        train_outputs, grads = forward_backward(owner)
-        forward = forward_error(torch, outputs, reference)
-        train_forward = forward_error(torch, train_outputs, reference)
+            outputs[name] = svo.render_volume(owner, *rays, *payloads, **settings)
+        if name == "octree8":
+            train_outputs[name], gradients[name] = reference, reference_grads
+        else:
+            train_outputs[name], gradients[name] = forward_backward(owner)
+    forward = forward_errors(torch, outputs, rays, settings, slab_reference)
+    train_forward = forward_errors(torch, train_outputs, rays, settings, slab_reference)
+
+    result = {}
+    for name in owners:
         gradient = {key: error_stats(torch, actual, expected)
-                    for key, actual, expected in zip(PAYLOADS, grads, reference_grads, strict=True)}
+                    for key, actual, expected in zip(PAYLOADS, gradients[name], reference_grads, strict=True)}
         backward_ok = all(stats["nonfinite_mismatch"] == 0 and stats["relative_l2"] <= GRAD_RTOL
                           for stats in gradient.values())
         result[name] = {
-            "pass": forward_passes(forward) and forward_passes(train_forward) and backward_ok,
-            "forward_error": forward,
-            "training_forward_error": train_forward,
+            "pass": forward_passes(forward[name]) and forward_passes(train_forward[name]) and backward_ok,
+            "forward_error": forward[name],
+            "training_forward_error": train_forward[name],
             "gradient_error": gradient,
-            "forward": measure(torch, lambda: svo.render_volume(owner, *rays, *payloads, **settings), repeats),
-            "forward_backward": measure(torch, lambda: forward_backward(owner), repeats),
         }
+    del outputs, train_outputs, gradients, reference, reference_grads
+    for name, owner in owners.items():
+        result[name]["forward"] = measure(
+            torch, lambda: svo.render_volume(owner, *rays, *payloads, **settings), repeats)
+        result[name]["forward_backward"] = measure(torch, lambda: forward_backward(owner), repeats)
     return result
 
 
@@ -408,20 +603,24 @@ def render_frame(svo, torch, owner, rays, payloads, settings, chunk):
         return result, (perf_counter() - start) * 1000
 
 
-def frame_metrics(svo, torch, owners, rays, payloads, settings, chunk, position):
+def frame_metrics(svo, torch, owners, rays, payloads, settings, chunk, position, slab_reference, image_width):
     order = LAYOUTS[position % len(LAYOUTS):] + LAYOUTS[:position % len(LAYOUTS)]
     rendered = {name: render_frame(svo, torch, owners[name], rays, payloads, settings, chunk) for name in order}
-    result = {}
-    for name, (values, elapsed) in rendered.items():
-        errors = forward_error(torch, values, rendered["octree8"][0])
-        result[name] = {"pass": forward_passes(errors), "wall_ms": elapsed, "forward_error": errors}
-    return result
+    errors = forward_errors(
+        torch, {name: values for name, (values, _) in rendered.items()},
+        rays, settings, slab_reference, image_width=image_width,
+    )
+    return {
+        name: {"pass": forward_passes(errors[name]), "wall_ms": elapsed, "forward_error": errors[name]}
+        for name, (_, elapsed) in rendered.items()
+    }
 
 
 def cuda_scene(svo, torch, args, manifest, name):
     prepared = manifest[name]
     scene_dir = args.output / name
     scene = svo.load(prepared["checkpoint"])
+    slab_reference = SlabDepthReference(scene.tree, scene.payloads["sigma"])
     owners, storage = upload_owners(svo, torch, scene.tree, scene_dir, prepared)
     for layout in BRICK_LAYOUTS:
         storage[layout]["cuda_file_reopen"] = check_cuda_reopen(
@@ -447,17 +646,17 @@ def cuda_scene(svo, torch, args, manifest, name):
         modes[mode] = record
         for size, rays in batches.items():
             record["batches"][str(size)] = batch_metrics(
-                svo, torch, owners, rays, payloads, settings, seed, args.repeats)
+                svo, torch, owners, rays, payloads, settings, seed, args.repeats, slab_reference)
         if name == "lego":
             for position, view in enumerate(VIEWS):
                 rays = tuple(torch.as_tensor(array, device="cuda")
                              for array in lego_rays(svo, frames[view], angle, args.resolution))
                 record["views"][str(view)] = frame_metrics(
-                    svo, torch, owners, rays, payloads, settings, args.chunk, position)
+                    svo, torch, owners, rays, payloads, settings, args.chunk, position, slab_reference, args.resolution)
                 print(f"Finished Lego view {view:03d} ({mode})", flush=True)
         else:
             print(f"Finished seeded sparse fixture ({mode})", flush=True)
-    return {"residency": storage, "modes": modes}
+    return {"residency": storage, "modes": modes, "fp64_distinct_rays_checked": len(slab_reference.traces)}
 
 
 def run_cuda(svo, args):
@@ -474,6 +673,8 @@ def run_cuda(svo, args):
         "seed": manifest["seed"],
         "forward_atol": FORWARD_ATOL,
         "gradient_relative_l2_tolerance": GRAD_RTOL,
+        "max_depth_disagreements_per_comparison": MAX_DEPTH_DISAGREEMENTS_PER_COMPARISON,
+        "max_fp64_rays_per_fixture": MAX_DEPTH_RAYS_PER_FIXTURE,
         "batch_rays": args.batch_rays,
         "repeats": args.repeats,
         "views": VIEWS,
