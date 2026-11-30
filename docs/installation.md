@@ -39,7 +39,11 @@ Optional extras:
 ```bash
 uv sync --extra viewer
 uv sync --extra lint
+uv sync --extra bricks
 ```
+
+The `bricks` extra is for [CUDA BrickGrid rendering](pytorch-rendering.md#brickgrid-rendering).
+The default package includes CPU BrickGrid build, query, and scene I/O.
 
 ## CPU Wheel Build
 

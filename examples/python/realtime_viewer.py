@@ -1,7 +1,7 @@
 """Interactive SVO forward-render viewer.
 
 Controls:
-    Left mouse drag: orbit around the model at target (0, 0, 0)
+    Left mouse drag: orbit around the scene
     Mouse wheel: zoom in/out
     R: reset camera
     Escape or Q: quit
@@ -13,6 +13,7 @@ Run:
     ./.venv/bin/python examples/python/realtime_viewer.py --device auto
     ./.venv/bin/python examples/python/realtime_viewer.py --device cuda --branching wide4
     ./.venv/bin/python examples/python/realtime_viewer.py --device cuda --branching wide4 --render-strategy intervals
+    ./.venv/bin/python examples/python/realtime_viewer.py --backend bricks --scene scene.svb
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import argparse
 import math
 import time
 from dataclasses import dataclass
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, Literal
 
@@ -28,6 +30,7 @@ import numpy as np
 
 import svo
 
+Backend = Literal["octree", "bricks"]
 RenderDevice = Literal["auto", "cpu", "cuda"]
 BranchingMode = Literal["octree8", "wide4"]
 RenderStrategy = Literal["direct", "intervals", "auto"]
@@ -35,12 +38,9 @@ RenderStrategy = Literal["direct", "intervals", "auto"]
 
 @dataclass(frozen=True)
 class ScenePayload:
-    tree: svo.Octree
+    topology: svo.Octree | svo.BrickGrid
     sigma_np: np.ndarray
     color_np: np.ndarray
-    num_leaves: int
-    num_nodes: int
-    branching: str
 
 
 @dataclass
@@ -48,6 +48,8 @@ class CameraOrbit:
     yaw: float = 0.75
     pitch: float = 0.28
     distance: float = 2.7
+    center: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    scale: float = 1.0
 
     def reset(self) -> None:
         self.yaw = 0.75
@@ -56,10 +58,11 @@ class CameraOrbit:
 
     def origin(self) -> list[float]:
         cos_pitch = math.cos(self.pitch)
+        radius = self.distance * self.scale
         return [
-            self.distance * cos_pitch * math.cos(self.yaw),
-            self.distance * math.sin(self.pitch),
-            self.distance * cos_pitch * math.sin(self.yaw),
+            self.center[0] + radius * cos_pitch * math.cos(self.yaw),
+            self.center[1] + radius * math.sin(self.pitch),
+            self.center[2] + radius * cos_pitch * math.sin(self.yaw),
         ]
 
 
@@ -72,43 +75,41 @@ class FrameProfile:
     display_ms: float = 0.0
 
 
-def torch_cuda_available() -> bool:
-    if not svo.cuda_enabled():
-        return False
-    try:
-        import torch
-    except ModuleNotFoundError:
-        return False
-    return bool(torch.cuda.is_available())
-
-
-def cuda_unavailable_reasons() -> list[str]:
+def cuda_unavailable_reasons(backend: Backend) -> list[str]:
     reasons: list[str] = []
-    if not svo.cuda_enabled():
+    if backend == "octree" and not svo.cuda_enabled():
         reasons.append("the installed `svo` extension was built without SVO_ENABLE_CUDA=ON")
-    try:
-        import torch
-    except ModuleNotFoundError:
+    if backend == "bricks" and find_spec("triton") is None:
+        reasons.append("Triton is required; install the bricks extra")
+    if find_spec("torch") is None:
         reasons.append("PyTorch is not installed in this virtual environment")
-    else:
-        if not torch.cuda.is_available():
-            reasons.append("PyTorch is installed but `torch.cuda.is_available()` is false")
+    if reasons:
+        return reasons
+
+    import torch
+
+    if not torch.cuda.is_available():
+        reasons.append("PyTorch is installed but `torch.cuda.is_available()` is false")
     return reasons
 
 
-def resolve_device(requested: RenderDevice) -> str:
+def resolve_device(requested: RenderDevice, backend: Backend) -> str:
     if requested == "cpu":
+        if backend == "bricks":
+            raise ValueError("--backend bricks requires CUDA Torch rendering")
         return "cpu"
-    if requested == "cuda":
-        reasons = cuda_unavailable_reasons()
-        if reasons:
-            details = "; ".join(reasons)
-            raise RuntimeError(f"--device cuda requested, but CUDA Torch rendering is not available: {details}")
+    reasons = cuda_unavailable_reasons(backend)
+    if not reasons:
         return "cuda"
-    return "cuda" if torch_cuda_available() else "cpu"
+    if requested == "auto" and backend == "octree":
+        return "cpu"
+    details = "; ".join(reasons)
+    raise RuntimeError(f"CUDA Torch rendering is unavailable for --backend {backend}: {details}")
 
 
-def build_sphere_scene(grid_size: int, radius: float, branching: BranchingMode) -> ScenePayload:
+def build_sphere_scene(
+    grid_size: int, radius: float, branching: BranchingMode, backend: Backend = "octree"
+) -> ScenePayload:
     inv_grid = 1.0 / float(grid_size)
     coords: list[tuple[int, int, int]] = []
     sigma_values: list[float] = []
@@ -135,47 +136,49 @@ def build_sphere_scene(grid_size: int, radius: float, branching: BranchingMode) 
                     )
                 )
 
-    coords_np = np.asarray(coords, dtype=np.int32)
+    coords_np = np.asarray(coords, dtype=np.int32).reshape(-1, 3)
     payload_indices = np.arange(len(coords_np), dtype=np.int32)
     root_bounds = np.asarray([[-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]], dtype=np.float32)
-    tree = svo.Octree.from_voxels(
-        coords_np,
-        max_depth=int(math.log2(grid_size)),
-        root_bounds=root_bounds,
-        payload_indices=payload_indices,
-        branching=branching,
-    )
+    max_depth = grid_size.bit_length() - 1
+    if backend == "bricks":
+        topology = svo.BrickGrid.from_voxels(
+            coords_np, max_depth=max_depth, root_bounds=root_bounds, payload_indices=payload_indices,
+        )
+    else:
+        topology = svo.Octree.from_voxels(
+            coords_np, max_depth=max_depth, root_bounds=root_bounds, payload_indices=payload_indices, branching=branching,
+        )
     return ScenePayload(
-        tree=tree,
-        sigma_np=np.asarray(sigma_values, dtype=np.float32),
-        color_np=np.asarray(color_values, dtype=np.float32),
-        num_leaves=len(coords_np),
-        num_nodes=tree.num_nodes,
-        branching=tree.branching,
+        topology,
+        np.asarray(sigma_values, dtype=np.float32),
+        np.asarray(color_values, dtype=np.float32).reshape(-1, 3),
     )
 
 
-def load_svo_scene(path: Path) -> ScenePayload:
-    loaded = svo.load(path, device="cpu")
+def load_scene(path: Path, backend: Backend) -> ScenePayload:
+    suffix = path.suffix.lower()
+    if suffix == ".svb":
+        if backend != "bricks":
+            raise ValueError(".svb scenes require --backend bricks")
+        loaded = svo.load_brick_grid(path)
+        topology = loaded.grid
+    else:
+        loaded = svo.load(path, device="cpu")
+        topology = loaded.tree
+        if backend == "bricks":
+            topology = svo.BrickGrid.from_octree(topology)
     payloads = loaded.payloads
     if "sigma" not in payloads or "color" not in payloads:
-        raise ValueError(".svo scene must contain 'sigma' and 'color' payload arrays for the viewer")
+        raise ValueError("scene must contain 'sigma' and 'color' payload arrays for the viewer")
     sigma = np.ascontiguousarray(payloads["sigma"], dtype=np.float32)
     color = np.ascontiguousarray(payloads["color"], dtype=np.float32)
     if sigma.ndim != 1:
-        raise ValueError(".svo scene payload 'sigma' must have shape (P,)")
+        raise ValueError("scene payload 'sigma' must have shape (P,)")
     if color.ndim != 2 or color.shape[1] != 3:
-        raise ValueError(".svo scene payload 'color' must have shape (P, 3)")
+        raise ValueError("scene payload 'color' must have shape (P, 3)")
     if sigma.shape[0] != color.shape[0]:
-        raise ValueError(".svo scene payload row counts must match")
-    return ScenePayload(
-        tree=loaded.tree,
-        sigma_np=sigma,
-        color_np=color,
-        num_leaves=loaded.tree.num_leaves,
-        num_nodes=loaded.tree.num_nodes,
-        branching=loaded.tree.branching,
-    )
+        raise ValueError("scene payload row counts must match")
+    return ScenePayload(topology, sigma, color)
 
 
 def tonemap(rgb: np.ndarray, opacity: np.ndarray) -> np.ndarray:
@@ -188,7 +191,7 @@ def tonemap(rgb: np.ndarray, opacity: np.ndarray) -> np.ndarray:
 def generate_rays(width: int, height: int, orbit: CameraOrbit, fov_y: float) -> tuple[np.ndarray, np.ndarray]:
     camera = svo.Camera.look_at(
         origin=orbit.origin(),
-        target=[0.0, 0.0, 0.0],
+        target=orbit.center,
         up=[0.0, 1.0, 0.0],
         width=width,
         height=height,
@@ -205,7 +208,7 @@ def render_cpu(
 ) -> tuple[np.ndarray, np.ndarray, FrameProfile]:
     start = time.perf_counter()
     rgb, _depth, opacity = svo.render_volume(
-        scene.tree,
+        scene.topology,
         origins,
         directions,
         scene.sigma_np,
@@ -219,17 +222,17 @@ def render_cpu(
 def prepare_cuda_scene(scene: ScenePayload, empty_space_accelerator: str, coarse_resolution: int) -> tuple[Any, Any, Any, Any | None]:
     import torch
 
-    cuda_tree = scene.tree.to("cuda")
+    cuda_topology = scene.topology.to("cuda")
     sigma = torch.as_tensor(scene.sigma_np, device="cuda")
     color = torch.as_tensor(scene.color_np, device="cuda")
     coarse_occupancy = None
     if empty_space_accelerator == "coarse":
-        coarse_occupancy = cuda_tree._coarse_occupancy(coarse_resolution)
-    return cuda_tree, sigma, color, coarse_occupancy
+        coarse_occupancy = cuda_topology._coarse_occupancy(coarse_resolution)
+    return cuda_topology, sigma, color, coarse_occupancy
 
 
 def render_cuda(
-    cuda_tree: Any,
+    cuda_topology: Any,
     sigma: Any,
     color: Any,
     origins: np.ndarray,
@@ -253,7 +256,7 @@ def render_cuda(
             timings.transfer_ms = (time.perf_counter() - transfer_start) * 1000.0
             render_start = time.perf_counter()
         rgb_t, _depth_t, opacity_t = svo.render_volume(
-            cuda_tree,
+            cuda_topology,
             origins_t,
             directions_t,
             sigma,
@@ -288,14 +291,21 @@ def draw_overlay(
     coarse_resolution: int,
     profile: FrameProfile | None = None,
 ) -> None:
-    lines = [
-        f"{fps:6.1f} FPS  {frame_ms:5.2f} ms",
-        f"backend: {device}   branching: {scene.branching}   strategy: {render_strategy}",
-        f"accelerator: {empty_space_accelerator}"
-        + (f"   coarse: {coarse_resolution}^3" if empty_space_accelerator == "coarse" else ""),
-        f"nodes: {scene.num_nodes}   leaves: {scene.num_leaves}",
-        "drag: orbit   wheel: zoom   R: reset   Q/Esc: quit",
-    ]
+    lines = [f"{fps:6.1f} FPS  {frame_ms:5.2f} ms"]
+    topology = scene.topology
+    if isinstance(topology, svo.BrickGrid):
+        lines.extend([
+            f"backend: bricks ({device})   directory: {topology.directory}",
+            f"topology: {topology.topology_bytes:,} bytes   payload rows: {topology.num_payload_rows:,}",
+        ])
+    else:
+        lines.extend([
+            f"backend: octree ({device})   branching: {topology.branching}   strategy: {render_strategy}",
+            f"accelerator: {empty_space_accelerator}"
+            + (f"   coarse: {coarse_resolution}^3" if empty_space_accelerator == "coarse" else ""),
+            f"nodes: {topology.num_nodes}   leaves: {topology.num_leaves}",
+        ])
+    lines.append("drag: orbit   wheel: zoom   R: reset   Q/Esc: quit")
     if profile is not None:
         lines[1:1] = [
             f"render: {profile.render_ms:5.2f} ms   transfer/readback: {profile.transfer_ms + profile.readback_ms:5.2f} ms",
@@ -312,11 +322,14 @@ def draw_overlay(
         surface.blit(text, (box.x + pad, box.y + pad + index * line_height))
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--width", type=int, default=320, help="Viewer render width.")
     parser.add_argument("--height", type=int, default=240, help="Viewer render height.")
-    parser.add_argument("--scene", type=Path, default=None, help="Optional .svo scene file to load instead of the sphere.")
+    parser.add_argument(
+        "--scene", type=Path, help="Optional .svo scene, or a standalone .svb with --backend bricks.",
+    )
+    parser.add_argument("--backend", choices=("octree", "bricks"), default="octree", help="Scene rendering backend.")
     parser.add_argument("--grid-size", type=int, default=64, help="Sphere grid size. Must be a power of two.")
     parser.add_argument("--radius", type=float, default=0.68, help="Sphere radius in root coordinates.")
     parser.add_argument("--fov-y", type=float, default=38.0, help="Vertical camera FOV in degrees.")
@@ -330,13 +343,13 @@ def parse_args() -> argparse.Namespace:
         "--device",
         choices=("auto", "cpu", "cuda"),
         default="auto",
-        help="Render backend. auto uses CUDA Torch when available, otherwise CPU.",
+        help="Compute device. For octrees, auto falls back to CPU.",
     )
     parser.add_argument(
         "--branching",
         choices=("octree8", "wide4"),
         default="octree8",
-        help="Tree topology to build. wide4 requires an even log2(grid-size).",
+        help="Octree topology to build. wide4 requires an even log2(grid-size).",
     )
     parser.add_argument(
         "--render-strategy",
@@ -362,23 +375,35 @@ def parse_args() -> argparse.Namespace:
         default=32,
         help="Macro-cell resolution for --empty-space-accelerator coarse.",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main() -> None:
     args = parse_args()
     if args.width <= 0 or args.height <= 0:
         raise ValueError("width and height must be positive")
+    if args.backend == "bricks":
+        if args.render_strategy == "intervals":
+            raise ValueError("--render-strategy intervals requires --backend octree")
+        if args.empty_space_accelerator == "coarse":
+            raise ValueError("--empty-space-accelerator coarse requires --backend octree")
+
     if args.scene is None:
         if args.grid_size <= 0 or args.grid_size & (args.grid_size - 1):
             raise ValueError("grid-size must be a positive power of two")
         if args.radius <= 0.0:
             raise ValueError("radius must be positive")
-        max_depth = int(math.log2(args.grid_size))
-        if args.branching == "wide4" and (max_depth % 2) != 0:
-            raise ValueError("wide4 requires an even log2(grid-size); use e.g. --grid-size 16, 64, or 256")
+        max_depth = args.grid_size.bit_length() - 1
+        if args.branching == "wide4":
+            if args.backend == "bricks":
+                raise ValueError("--branching wide4 requires --backend octree for the demo sphere")
+            if max_depth % 2 != 0:
+                raise ValueError("wide4 requires an even log2(grid-size); use e.g. --grid-size 16, 64, or 256")
+        if args.backend == "bricks" and max_depth > 10:
+            raise ValueError("--backend bricks supports --grid-size up to 1024")
 
-    device = resolve_device(args.device)
+    scene = load_scene(args.scene, args.backend) if args.scene is not None else None
+    device = resolve_device(args.device, args.backend)
     render_strategy = "direct" if args.render_strategy == "auto" else args.render_strategy
     if render_strategy == "intervals" and device != "cuda":
         raise ValueError("--render-strategy intervals requires --device cuda or --device auto resolving to CUDA")
@@ -394,7 +419,8 @@ def main() -> None:
             "pygame is required for the real-time viewer; install it with `uv sync --extra viewer`"
         ) from error
 
-    scene = load_svo_scene(args.scene) if args.scene is not None else build_sphere_scene(args.grid_size, args.radius, args.branching)
+    if scene is None:
+        scene = build_sphere_scene(args.grid_size, args.radius, args.branching, args.backend)
     cuda_resources = prepare_cuda_scene(scene, args.empty_space_accelerator, args.coarse_resolution) if device == "cuda" else None
 
     pygame.init()
@@ -403,6 +429,10 @@ def main() -> None:
     font = pygame.font.Font(None, 22)
     clock = pygame.time.Clock()
     orbit = CameraOrbit()
+    if isinstance(scene.topology, svo.BrickGrid):
+        lower, upper = np.asarray(scene.topology.root_bounds, dtype=np.float64)
+        orbit.center = tuple((lower + upper) * 0.5)
+        orbit.scale = float(np.max(upper - lower) * 0.5)
     dragging = False
     last_mouse = (0, 0)
     fps_ema = 0.0
@@ -441,9 +471,9 @@ def main() -> None:
         origins, directions = generate_rays(args.width, args.height, orbit, args.fov_y)
         if device == "cuda":
             assert cuda_resources is not None
-            cuda_tree, sigma_t, color_t, coarse_occupancy = cuda_resources
+            cuda_topology, sigma_t, color_t, coarse_occupancy = cuda_resources
             rgb, opacity, profile = render_cuda(
-                cuda_tree,
+                cuda_topology,
                 sigma_t,
                 color_t,
                 origins,

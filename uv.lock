@@ -1363,6 +1363,10 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+bricks = [
+    { name = "torch" },
+    { name = "triton", marker = "sys_platform == 'linux'" },
+]
 lint = [
     { name = "ruff" },
 ]
@@ -1387,9 +1391,11 @@ requires-dist = [
     { name = "pygame", marker = "extra == 'viewer'", specifier = ">=2.5" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },
     { name = "ruff", marker = "extra == 'lint'", specifier = ">=0.8" },
+    { name = "torch", marker = "extra == 'bricks'" },
     { name = "torch", marker = "extra == 'torch'" },
+    { name = "triton", marker = "sys_platform == 'linux' and extra == 'bricks'" },
 ]
-provides-extras = ["test", "lint", "viz", "viewer", "torch"]
+provides-extras = ["test", "lint", "viz", "viewer", "torch", "bricks"]
 
 [[package]]
 name = "sympy"

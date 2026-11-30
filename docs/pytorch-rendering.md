@@ -112,3 +112,36 @@ rgb, depth, opacity = renderer(origins_cuda, directions_cuda, sigma, color)
 
 Avoid converting CUDA tensors to CPU unless explicitly inspecting or saving
 results.
+
+## BrickGrid rendering
+
+Build and inspect `BrickGrid` on CPU with the default package. To render bricks
+on a CUDA GPU, install CUDA-enabled PyTorch and its compatible Triton package.
+The optional `bricks` extra declares both dependencies for Linux.
+
+```bash
+uv sync --extra bricks
+```
+
+Use `grid.to("cuda")` to upload a host grid, or use
+`svo.load_brick_grid(path, device="cuda")` to upload a saved grid and its payloads
+together. Pass the CUDA grid to `svo.render_volume` or `svo.VolumeRenderer`.
+Origins, directions, density `sigma` of shape `(P,)`, and RGB `color` of
+shape `(P, 3)` are FP32 Torch tensors on the same CUDA device.
+
+```python
+scene = svo.load_brick_grid("scene.svb", device="cuda")
+rgb, depth, opacity = svo.render_volume(
+    scene.grid, origins, directions, scene.payloads["sigma"], scene.payloads["color"]
+)
+```
+
+Use `render_strategy="direct"` or `"auto"`. Brick rendering uses its packed
+directory for empty-space skipping. Interval rendering and
+`coarse_occupancy` require an octree.
+
+Keep the grid fixed while training. Put the trainable density and color tensors
+or their logits in a Torch optimizer and compute losses from RGB and opacity.
+Autograd computes payload gradients. Depth is forward-only. See
+[Brick payload optimization](examples.md#brick-payload-optimization) for a
+runnable example.
