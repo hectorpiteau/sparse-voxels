@@ -167,3 +167,38 @@ def test_cuda_crosses_faces_with_collapsed_fp32_times(torch_cuda):
     torch.testing.assert_close(rgb, opacity[:, None] * color)
     grad_sigma, = torch.autograd.grad(opacity.sum(), (sigma,))
     torch.testing.assert_close(grad_sigma, 0.5 * torch.exp(-sigma / 2))
+
+
+@pytest.mark.parametrize("directory", ["direct", "hash"])
+def test_cuda_preserves_positive_grazing_intervals(torch_cuda, directory):
+    from svo.brick_grid import BrickGrid
+
+    torch = torch_cuda
+    grid = BrickGrid.from_leaf_specs(
+        [[256, 256, 256]], [7], max_depth=9,
+        root_bounds=((-1.5, -1.5, -1.5), (1.5, 1.5, 1.5)), directory=directory,
+    ).to("cuda")
+    # The cell starts at x=y=0. The first two rays skim its corner in
+    # opposite directions along x+y=offset. The last two touch the corner.
+    offset = 2 ** -17
+    z = 3 / 256
+    origins = torch.tensor([
+        [-1, 1 + offset, z], [1, -1 + offset, z], [-1, 1, z], [1, -1, z],
+    ], dtype=torch.float32, device=grid.device)
+    directions = origins.new_tensor([[1, -1, 0], [-1, 1, 0], [1, -1, 0], [-1, 1, 0]])
+    density = 0.002
+    sigma = origins.new_tensor([density])
+    color = origins.new_tensor([[0.25, 0.5, 1]])
+    _, depth, opacity = grid.render(origins, directions, sigma, color)
+
+    direction_length = np.sqrt(2.0)
+    enter = depth.new_tensor([1, 1 - offset]) * direction_length
+    exit = depth.new_tensor([1 + offset, 1]) * direction_length
+    assert ((enter < depth[:2]) & (depth[:2] < exit)).all()
+    torch.testing.assert_close(depth[:2], (enter + exit) * 0.5, rtol=0, atol=4e-7)
+    alpha = -np.expm1(-density * offset * direction_length)
+    assert (opacity[:2] > 0).all()
+    # A few FP32 ulps of entry/exit error are material over this ~1e-5 chord.
+    torch.testing.assert_close(opacity[:2], torch.full_like(opacity[:2], alpha), rtol=0.03, atol=0)
+    assert torch.isposinf(depth[2:]).all()
+    assert opacity[2:].eq(0).all()
