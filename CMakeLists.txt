@@ -13,6 +13,7 @@ option(SVO_ENABLE_CUDA "Enable CUDA components" OFF)
 option(SVO_ENABLE_PYTHON "Enable Python packaging hooks" OFF)
 option(SVO_ENABLE_TORCH "Enable PyTorch integration hooks" OFF)
 option(SVO_BUILD_TESTS "Build C++ smoke tests" ON)
+option(SVO_BUILD_SPARSE_SURFACE "Build the experimental CPU surface exporter" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -216,5 +217,28 @@ if(BUILD_TESTING AND SVO_BUILD_TESTS)
     add_executable(svo_voxel_regularization_cuda_test tests/cpp/test_voxel_regularization_cuda.cpp)
     target_link_libraries(svo_voxel_regularization_cuda_test PRIVATE svo_core)
     add_test(NAME svo_voxel_regularization_cuda_test COMMAND svo_voxel_regularization_cuda_test)
+  endif()
+endif()
+
+if(SVO_BUILD_SPARSE_SURFACE)
+  add_library(svo_sparse_surface_experiment STATIC examples/cpp/sparse_surface/extract.cpp)
+  target_link_libraries(svo_sparse_surface_experiment PUBLIC svo_core)
+  target_include_directories(svo_sparse_surface_experiment PUBLIC examples/cpp/sparse_surface)
+
+  add_executable(svo_sparse_surface examples/cpp/sparse_surface/main.cpp)
+  target_link_libraries(svo_sparse_surface PRIVATE svo_sparse_surface_experiment)
+
+  if(BUILD_TESTING AND SVO_BUILD_TESTS)
+    add_executable(svo_sparse_surface_test tests/cpp/test_sparse_surface.cpp)
+    target_link_libraries(svo_sparse_surface_test PRIVATE svo_sparse_surface_experiment)
+    add_test(NAME svo_sparse_surface_test COMMAND svo_sparse_surface_test)
+    add_test(
+      NAME svo_sparse_surface_cli_test
+      COMMAND ${CMAKE_COMMAND}
+        -DEXPORTER=$<TARGET_FILE:svo_sparse_surface>
+        -DFIXTURE_WRITER=$<TARGET_FILE:svo_sparse_surface_test>
+        -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/sparse-surface-cli-test
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp/test_sparse_surface_cli.cmake
+    )
   endif()
 endif()
