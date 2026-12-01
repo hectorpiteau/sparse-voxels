@@ -3,6 +3,8 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstring>
 #include <cstdint>
 #include <limits>
@@ -1494,13 +1496,23 @@ class CudaOctreeOwner {
     return CudaCoarseOccupancyOwner(host_octree_, resolution, device_index_);
   }
 
-  CudaVoxelAdjacencyOwner voxel_adjacency() const {
+  CudaVoxelAdjacencyOwner voxel_adjacency(std::array<double, 2>* timings = nullptr) const {
+    using Clock = std::chrono::steady_clock;
+    using Milliseconds = std::chrono::duration<double, std::milli>;
+    const auto start = timings != nullptr ? Clock::now() : Clock::time_point{};
     svo::VoxelAdjacency adjacency;
     {
       py::gil_scoped_release release;
       adjacency = svo::build_voxel_adjacency(host_octree_);
     }
-    return CudaVoxelAdjacencyOwner(std::move(adjacency), device_index_);
+    if (timings == nullptr) {
+      return CudaVoxelAdjacencyOwner(std::move(adjacency), device_index_);
+    }
+    const auto upload_start = Clock::now();
+    CudaVoxelAdjacencyOwner owner(std::move(adjacency), device_index_);
+    *timings = {Milliseconds(upload_start - start).count(),
+                Milliseconds(Clock::now() - upload_start).count()};
+    return owner;
   }
 
   py::object query(py::object points, bool return_payload_indices) const {
@@ -3245,8 +3257,16 @@ Build a CUDA-resident coarse occupancy grid for debug/benchmark rendering.
 )pbdoc")
       .def(
           "_build_voxel_adjacency",
-          &CudaOctreeOwner::voxel_adjacency,
+          [](const CudaOctreeOwner& octree) { return octree.voxel_adjacency(); },
           "Build and upload immutable face adjacency for this topology.")
+      .def(
+          "_profile_voxel_adjacency",
+          [](const CudaOctreeOwner& octree) {
+            std::array<double, 2> timings{};
+            auto adjacency = octree.voxel_adjacency(&timings);
+            return py::make_tuple(std::move(adjacency), timings[0], timings[1]);
+          },
+          "Return native adjacency, host build milliseconds, and device upload milliseconds.")
       .def("_release", &CudaOctreeOwner::release)
       .def("__repr__", &cuda_octree_repr);
 

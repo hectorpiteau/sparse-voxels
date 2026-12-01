@@ -24,6 +24,7 @@ import os
 import struct
 import time
 import zlib
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -73,6 +74,39 @@ class CudaNerfDataset:
     height: int
     image_count: int
     pixels_per_image: int
+
+
+class RayTileGrouping:
+    """Stable grouping by camera and Morton-ordered image tiles."""
+
+    def __init__(self, torch: Any, width: int, height: int, tile_size: int, device: str) -> None:
+        if tile_size <= 0:
+            raise ValueError("tile_size must be positive")
+        if width <= 0 or height <= 0:
+            raise ValueError("image dimensions must be positive")
+
+        tile_x = np.arange(width, dtype=np.int64) // tile_size
+        tile_y = np.arange(height, dtype=np.int64) // tile_size
+        bits = ((max(width, height) - 1) // tile_size).bit_length()
+        morton_x = np.zeros_like(tile_x)
+        morton_y = np.zeros_like(tile_y)
+        for bit in range(bits):
+            morton_x |= ((tile_x >> bit) & 1) << (2 * bit)
+            morton_y |= ((tile_y >> bit) & 1) << (2 * bit + 1)
+        pixel_keys = (morton_y[:, None] | morton_x[None, :]).reshape(-1)
+        self._pixel_keys = torch.as_tensor(pixel_keys, device=device)
+        self._camera_stride = 1 << (2 * bits)
+
+    def permutation(self, image_indices: Any, pixel_indices: Any) -> Any:
+        """Return indices into the original batch in grouped order."""
+        keys = image_indices * self._camera_stride + self._pixel_keys.index_select(0, pixel_indices)
+        return keys.argsort(stable=True)
+
+
+def invert_ray_permutation(torch: Any, order: Any) -> Any:
+    """Return indices that restore the original order via index_select."""
+    positions = torch.arange(order.numel(), device=order.device, dtype=order.dtype)
+    return torch.empty_like(order).scatter_(0, order, positions)
 
 
 def _png_chunk(tag: bytes, payload: bytes) -> bytes:
@@ -526,9 +560,9 @@ def ray_color_regularization_enabled(args: argparse.Namespace) -> bool:
     return args.ray_color_weight > 0.0
 
 
-def make_tv_adjacency(tree: Any) -> Any:
+def make_tv_adjacency(tree: Any, *, profile: Any = None) -> Any:
     start = time.perf_counter()
-    adjacency = svo.build_voxel_adjacency(tree)
+    adjacency = svo.build_voxel_adjacency(tree) if profile is None else profile.build_adjacency(tree)
     elapsed_ms = (time.perf_counter() - start) * 1000.0
     print(
         "tv_adjacency built "
@@ -539,7 +573,7 @@ def make_tv_adjacency(tree: Any) -> Any:
     return adjacency
 
 
-def maybe_make_tv_adjacency(tree: Any, max_build_leaves: int) -> Any | None:
+def maybe_make_tv_adjacency(tree: Any, max_build_leaves: int, *, profile: Any = None) -> Any | None:
     leaf_count = int(tree.num_leaves)
     if max_build_leaves > 0 and leaf_count > max_build_leaves:
         print(
@@ -548,7 +582,7 @@ def maybe_make_tv_adjacency(tree: Any, max_build_leaves: int) -> Any | None:
             "increase --tv-max-build-leaves or set it to 0 to force a full rebuild"
         )
         return None
-    return make_tv_adjacency(tree)
+    return make_tv_adjacency(tree, profile=profile)
 
 
 def active_tv_edge_count(tv_adjacency: Any | None, edge_samples: int) -> int:
@@ -610,13 +644,13 @@ def _sample_from_flat_pool(torch: Any, pool: Any, count: int, device: str) -> An
     return pool[choices]
 
 
-def sample_training_rays(
+def sample_training_indices(
     torch: Any,
     dataset: CudaNerfDataset,
     rays_per_step: int,
     device: str,
     foreground_fraction: float,
-) -> tuple[Any, Any, Any]:
+) -> tuple[Any, Any]:
     use_balanced = foreground_fraction > 0.0 and dataset.foreground_indices.numel() > 0 and dataset.background_indices.numel() > 0
     if use_balanced:
         foreground_count = min(rays_per_step, int(round(rays_per_step * foreground_fraction)))
@@ -635,10 +669,31 @@ def sample_training_rays(
         image_indices = torch.randint(dataset.image_count, (rays_per_step,), device=device)
         pixel_indices = torch.randint(dataset.pixels_per_image, (rays_per_step,), device=device)
 
+    return image_indices, pixel_indices
+
+
+def gather_training_rays(dataset: CudaNerfDataset, image_indices: Any, pixel_indices: Any) -> tuple[Any, Any, Any]:
     origins = dataset.origins[image_indices, pixel_indices]
     directions = dataset.directions[image_indices, pixel_indices]
     target = dataset.images[image_indices, pixel_indices]
     return origins.contiguous(), directions.contiguous(), target.contiguous()
+
+
+def sample_training_rays(
+    torch: Any,
+    dataset: CudaNerfDataset,
+    rays_per_step: int,
+    device: str,
+    foreground_fraction: float,
+    *,
+    grouping: RayTileGrouping | None = None,
+) -> tuple[Any, Any, Any]:
+    image_indices, pixel_indices = sample_training_indices(torch, dataset, rays_per_step, device, foreground_fraction)
+    if grouping is not None:
+        order = grouping.permutation(image_indices, pixel_indices)
+        image_indices = image_indices.index_select(0, order)
+        pixel_indices = pixel_indices.index_select(0, order)
+    return gather_training_rays(dataset, image_indices, pixel_indices)
 
 
 def render_debug_image(
@@ -765,9 +820,13 @@ def refine_training_state(
     min_depth: int,
     max_leaf_growth: float,
     growth_policy: str,
+    backend: str = "reference",
+    profile_stage: Any = None,
 ) -> tuple[Any, Any, Any, Any, dict[str, int]]:
+    stage = profile_stage or nullcontext
     with torch.no_grad():
-        sigma, color = render_payloads(torch, raw_sigma, raw_color)
+        with stage("constrain_payloads"):
+            sigma, color = render_payloads(torch, raw_sigma, raw_color)
         result = svo.refine_octree(
             cuda_tree,
             sigma,
@@ -779,17 +838,21 @@ def refine_training_state(
             leaf_scores=sigma.detach(),
             max_leaf_growth=max_leaf_growth,
             growth_policy=growth_policy,
+            backend=backend,
+            _profile_stage=profile_stage,
         )
-        # Convert constrained payload values back to unconstrained optimizer parameters.
-        new_sigma = torch.clamp(result.sigma.detach(), min=1.0e-6)
-        new_color = torch.clamp(result.color.detach(), min=1.0e-6, max=1.0 - 1.0e-6)
-        raw_sigma = torch.log(torch.expm1(new_sigma)).detach().requires_grad_(True)
-        raw_color = torch.logit(new_color).detach().requires_grad_(True)
-        optimizer = make_optimizer(torch, raw_sigma, raw_color, learning_rate)
+        with stage("unconstrain_payloads"):
+            # Convert constrained payload values back to unconstrained optimizer parameters.
+            new_sigma = torch.clamp(result.sigma.detach(), min=1.0e-6)
+            new_color = torch.clamp(result.color.detach(), min=1.0e-6, max=1.0 - 1.0e-6)
+            raw_sigma = torch.log(torch.expm1(new_sigma)).detach().requires_grad_(True)
+            raw_color = torch.logit(new_color).detach().requires_grad_(True)
+        with stage("adam_reset"):
+            optimizer = make_optimizer(torch, raw_sigma, raw_color, learning_rate)
     return result.cuda_tree, raw_sigma, raw_color, optimizer, result.stats
 
 
-def train(args: argparse.Namespace) -> None:
+def train(args: argparse.Namespace, *, initial_state: Any = None, profile: Any = None) -> None:
     print("start train")
     torch = require_cuda_torch()
     device = "cuda"
@@ -819,18 +882,29 @@ def train(args: argparse.Namespace) -> None:
         return
 
     dataset = dataset_to_cuda(torch, dataset_cpu, device)
+    grouping = (
+        RayTileGrouping(torch, dataset.width, dataset.height, args.ray_group_tile_size, device)
+        if args.ray_group_tile_size > 0
+        else None
+    )
     print("dataset on cuda")
-
-    tree = svo.Octree.full_grid(max_depth=args.max_depth, leaf_depth=args.leaf_depth, root_bounds=root_bounds)
-    print(f"svo created with root_bounds={root_bounds.tolist()}")
-
-    cuda_tree = tree.to("cuda")
+    if profile is not None:
+        profile.record_dataset(dataset)
+    if initial_state is None:
+        tree = svo.Octree.full_grid(max_depth=args.max_depth, leaf_depth=args.leaf_depth, root_bounds=root_bounds)
+        print(f"svo created with root_bounds={root_bounds.tolist()}")
+        cuda_tree = tree.to("cuda")
+        initial_description = f"max_depth={args.max_depth} leaf_depth={args.leaf_depth}"
+    else:
+        cuda_tree, raw_sigma, raw_color = initial_state(torch, device)
+        initial_description = f"max_depth={cuda_tree.max_depth} initial=saved"
     tv_adjacency = (
-        maybe_make_tv_adjacency(cuda_tree, args.tv_max_build_leaves)
+        maybe_make_tv_adjacency(cuda_tree, args.tv_max_build_leaves, profile=profile)
         if tv_regularization_enabled(args)
         else None
     )
-    raw_sigma, raw_color = make_parameters(torch, cuda_tree.num_leaves, device)
+    if initial_state is None:
+        raw_sigma, raw_color = make_parameters(torch, cuda_tree.num_leaves, device)
     optimizer = make_optimizer(torch, raw_sigma, raw_color, args.learning_rate)
 
     args.output.mkdir(parents=True, exist_ok=True)
@@ -840,14 +914,17 @@ def train(args: argparse.Namespace) -> None:
     )
     print(
         "refinement config "
-        f"max_depth={args.max_depth} leaf_depth={args.leaf_depth} "
+        f"{initial_description} "
         f"every={args.refine_every} warmup={args.refine_warmup} "
         f"split={args.split_threshold:g} prune={args.prune_threshold:g} "
         f"merge={args.merge_threshold:g} max_leaf_growth={args.max_leaf_growth:g} "
         f"growth_policy={args.growth_policy}"
     )
+    if profile is not None:
+        profile.record_checkpoint(0, cuda_tree, tv_adjacency, raw_sigma, raw_color)
 
     for step in range(1, args.steps + 1):
+        step_start = time.perf_counter() if profile is not None else 0.0
         should_log = step == 1 or step % args.log_every == 0
         origins, directions, target = sample_training_rays(
             torch,
@@ -855,6 +932,7 @@ def train(args: argparse.Namespace) -> None:
             args.rays_per_step,
             device,
             args.foreground_ray_fraction,
+            grouping=grouping,
         )
         sigma, color = render_payloads(torch, raw_sigma, raw_color)
 
@@ -938,12 +1016,26 @@ def train(args: argparse.Namespace) -> None:
         loss = photo_loss + tv_loss + float(args.ray_color_weight) * ray_color_loss
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
+        if profile is not None:
+            profile.optimizer_start.record()
         optimizer.step()
+        if profile is not None:
+            profile.optimizer_end.record()
 
         photo_mse = float(photo_loss.detach().item())
         tv_value = float(tv_loss.detach().item())
         ray_color_value = float(ray_color_loss.detach().item())
         total_loss = float(loss.detach().item())
+        if profile is not None:
+            profile.record_step(
+                step,
+                wall_ms=(time.perf_counter() - step_start) * 1000.0,
+                render_ms=render_ms,
+                logged=should_log,
+                active_edges=active_tv_edge_count(tv_adjacency, args.tv_edge_samples),
+                photo_loss=photo_mse,
+                tv_loss=tv_value,
+            )
         if should_log:
             print(
                 f"step={step:05d} loss={total_loss:.6f} photo={photo_mse:.6f} "
@@ -968,6 +1060,7 @@ def train(args: argparse.Namespace) -> None:
             write_png_rgb(args.output / f"step_{step:06d}.png", image_to_uint8(image))
 
         if args.refine_every > 0 and step >= args.refine_warmup and step % args.refine_every == 0:
+            refine_start = time.perf_counter() if profile is not None else 0.0
             cuda_tree, raw_sigma, raw_color, optimizer, stats = refine_training_state(
                 torch,
                 cuda_tree,
@@ -980,7 +1073,12 @@ def train(args: argparse.Namespace) -> None:
                 min_depth=args.min_depth,
                 max_leaf_growth=args.max_leaf_growth,
                 growth_policy=args.growth_policy,
+                backend=getattr(args, "refinement_backend", "reference"),
+                profile_stage=getattr(profile, "refinement_stage", None),
             )
+            if profile is not None:
+                torch.cuda.synchronize()
+                replacement_ms = (time.perf_counter() - refine_start) * 1000.0
             print(
                 "refine "
                 f"old={stats['old_leaves']} new={stats['new_leaves']} "
@@ -989,10 +1087,22 @@ def train(args: argparse.Namespace) -> None:
                 f"prune={stats['pruned_leaves']} merge={stats['merged_groups']}"
             )
             tv_adjacency = (
-                maybe_make_tv_adjacency(cuda_tree, args.tv_max_build_leaves)
+                maybe_make_tv_adjacency(cuda_tree, args.tv_max_build_leaves, profile=profile)
                 if tv_regularization_enabled(args)
                 else None
             )
+            if profile is not None:
+                torch.cuda.synchronize()
+                profile.record_checkpoint(
+                    step,
+                    cuda_tree,
+                    tv_adjacency,
+                    raw_sigma,
+                    raw_color,
+                    replacement_ms=replacement_ms,
+                    pause_ms=(time.perf_counter() - refine_start) * 1000.0,
+                    refinement=stats,
+                )
 
     if args.save_svo is not None:
         with torch.no_grad():
@@ -1002,7 +1112,7 @@ def train(args: argparse.Namespace) -> None:
         print(f"saved SVO scene to {args.save_svo}")
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", type=Path, default=Path("data/nerf"), help="Default dataset directory.")
     parser.add_argument("--split", default="train", help="Dataset split name used when --transforms-json is omitted.")
@@ -1027,6 +1137,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", type=Path, default=Path("outputs/nerf_octree"), help="Output checkpoint PNG directory.")
     parser.add_argument("--steps", type=int, default=2000)
     parser.add_argument("--rays-per-step", type=int, default=8192)
+    parser.add_argument(
+        "--ray-group-tile-size",
+        type=int,
+        default=0,
+        help="Experimentally group sampled rays by camera and square image tiles of this size. 0 disables grouping.",
+    )
     parser.add_argument(
         "--foreground-ray-fraction",
         type=float,
@@ -1132,6 +1248,10 @@ def parse_args() -> argparse.Namespace:
         help="Skip CPU TV edge rebuild above this leaf count; 0 forces rebuilding at any size.",
     )
     parser.add_argument("--log-every", type=int, default=20)
+    parser.add_argument(
+        "--refinement-backend", choices=("reference", "gpu"), default="reference",
+        help="Use experimental CUDA active-cell compaction for refinement.",
+    )
     parser.add_argument("--refine-every", type=int, default=500)
     parser.add_argument("--refine-warmup", type=int, default=500)
     parser.add_argument("--split-threshold", type=float, default=0.5)
@@ -1155,7 +1275,7 @@ def parse_args() -> argparse.Namespace:
         help="Use threads for low overhead or processes to bypass the GIL in the pure-Python PNG decoder.",
     )
     parser.add_argument("--seed", type=int, default=20260714)
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main() -> None:
@@ -1164,6 +1284,8 @@ def main() -> None:
         raise ValueError("steps must be positive")
     if args.rays_per_step <= 0:
         raise ValueError("rays-per-step must be positive")
+    if args.ray_group_tile_size < 0:
+        raise ValueError("ray-group-tile-size must be non-negative")
     if not 0.0 <= args.foreground_ray_fraction <= 1.0:
         raise ValueError("foreground-ray-fraction must be in [0, 1]")
     if not 0.0 <= args.foreground_alpha_threshold < 1.0:

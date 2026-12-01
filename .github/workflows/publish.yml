@@ -43,7 +43,7 @@ jobs:
             fi
             export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SPARSE_VOXEL_OCTREE="$TEST_VERSION"
           fi
-          uv build --sdist
+          uv build --sdist --no-sources
           shopt -s nullglob
           archives=(dist/*.tar.gz)
           test "${#archives[@]}" -eq 1
@@ -53,13 +53,15 @@ jobs:
         with:
           package-dir: ${{ steps.sdist.outputs.path }}
           output-dir: dist
-      - name: Check package artifacts
-        run: python scripts/check_package.py --skip-install --for-pypi
+      - name: Check package artifacts and source install
+        run: python scripts/check_package.py --skip-wheel-install --for-upload
       - name: Upload distributions
         uses: actions/upload-artifact@v4
         with:
           name: sparse-voxels-dist
-          path: dist/*
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
           if-no-files-found: error
 
   verify-brick-wheel:
@@ -91,7 +93,7 @@ jobs:
   publish-pypi:
     name: Publish to PyPI
     needs: verify-brick-wheel
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

@@ -223,3 +223,144 @@ def test_refine_octree_torch_cuda_remaps_payloads_on_cuda() -> None:
         result.color[split_rows],
         torch.tensor([[1.0, 0.5, 0.25]], device="cuda").expand(8, 3),
     )
+
+
+def mixed_refinement_inputs():
+    """Two merge groups, one prune, and stable split ties at mixed depths."""
+    coarse, _, _ = svo.Octree.full_grid(max_depth=4, leaf_depth=1).leaf_specs
+    offsets, _, _ = svo.Octree.full_grid(max_depth=1, leaf_depth=1).leaf_specs
+    coords = np.concatenate([coarse[3:], (coarse[:3, None] + offsets * 4).reshape(-1, 3)])
+    depths = np.array([1] * 5 + [2] * 24, dtype=np.int32)
+    provisional = svo.Octree.from_leaf_specs(coords, depths, np.arange(len(coords)), max_depth=4)
+    coords, depths, _ = provisional.leaf_specs
+    tree = svo.Octree.from_leaf_specs(coords, depths, np.arange(len(coords)), max_depth=4)
+    octants = (coords // 8) @ np.array([1, 2, 4])
+    scores = np.full(len(coords), 0.45, dtype=np.float32)
+    scores[octants == 0] = np.linspace(0.1, 0.3, 8, dtype=np.float32)
+    scores[octants == 1] = 0.9
+    scores[octants == 2] = -0.25
+    scores[octants == 3] = -0.75
+    sigma = np.linspace(0.1, 1.0, len(coords), dtype=np.float32)
+    color = np.stack((sigma, 1.0 - sigma, sigma**2), axis=1)
+    options = dict(split_threshold=0.8, prune_threshold=-0.5, merge_threshold=0.35,
+                   max_leaf_growth=1.2, growth_policy="ranked", min_depth=1)
+    return tree, sigma, color, scores, options
+
+
+@pytest.mark.parametrize("variant", ["competing", "overlap", "incomplete_group", "noop", "pruned", "empty", "root"])
+def test_tensor_compaction_matches_cpu_plan(variant) -> None:
+    torch = pytest.importorskip("torch")
+    from svo.refinement import _build_refined_specs, _compact_active_cells
+
+    tree, sigma, _, scores, options = mixed_refinement_inputs()
+    if variant == "overlap":
+        options.update(merge_threshold=1.0)
+    elif variant == "incomplete_group":
+        scores[np.flatnonzero(scores == -0.25)[0]] = -0.75
+    elif variant == "noop":
+        options.update(split_threshold=2.0, prune_threshold=-1.0, merge_threshold=None)
+    elif variant in ("pruned", "empty"):
+        options.update(split_threshold=2.0, prune_threshold=1.0, merge_threshold=1.1)
+        if variant == "empty":
+            tree = svo.Octree.from_leaf_specs(
+                np.empty((0, 3), dtype=np.int32), np.empty(0, dtype=np.int32),
+                np.empty(0, dtype=np.int32), max_depth=4,
+            )
+            scores = scores[:0]
+    elif variant == "root":
+        tree = svo.Octree.full_grid(max_depth=0, leaf_depth=0)
+        scores = sigma[:1]
+        options.update(min_depth=0)
+    options.update(max_depth=tree.max_depth)
+    coords, depths, _ = tree.leaf_specs
+    expected_coords, expected_depths, _, expected_old, expected_source, expected_merges, expected_stats = (
+        _build_refined_specs(tree, scores, **options)
+    )
+    specs, old, source, groups, stats = _compact_active_cells(
+        torch.from_numpy(coords), torch.from_numpy(depths), torch.from_numpy(scores),
+        tree_depth=tree.max_depth, **options,
+    )
+    np.testing.assert_array_equal(specs[:, :3], expected_coords)
+    np.testing.assert_array_equal(specs[:, 3], expected_depths)
+    np.testing.assert_array_equal(old, expected_old)
+    np.testing.assert_array_equal(source, expected_source)
+    assert {int(old[group[0]]): group.tolist() for group in groups} == expected_merges
+    assert stats == expected_stats
+    if variant == "competing":
+        assert stats == {
+            "old_leaves": 29, "new_leaves": 21, "split_candidates": 8, "split_leaves": 1,
+            "deferred_split_leaves": 7, "pruned_leaves": 1, "merged_groups": 2,
+        }
+        assert np.flatnonzero(np.bincount(expected_source, minlength=29) == 8).tolist() == [
+            int(np.flatnonzero(scores == 0.9)[0])
+        ]
+
+
+def test_gpu_refinement_matches_cpu_and_cuda_reference() -> None:
+    torch = pytest.importorskip("torch")
+    if not svo.cuda_enabled() or not torch.cuda.is_available():
+        pytest.skip("CUDA extension and CUDA Torch are required")
+
+    tree, sigma, color, scores, options = mixed_refinement_inputs()
+    expected = svo.refine_octree(tree, sigma, color, leaf_scores=scores, **options)
+    cuda_tree = tree.to("cuda")
+    cuda_sigma = torch.as_tensor(sigma, device="cuda").requires_grad_()
+    cuda_color = torch.as_tensor(color, device="cuda").requires_grad_()
+    cuda_scores = torch.as_tensor(scores, device="cuda")
+    reference = svo.refine_octree(cuda_tree, cuda_sigma, cuda_color, leaf_scores=cuda_scores, **options)
+    result = svo.refine_octree(cuda_tree, cuda_sigma, cuda_color, leaf_scores=cuda_scores,
+                               backend="gpu", **options)
+    assert result.stats == reference.stats == expected.stats
+    for actual_spec, expected_spec in zip(result.cuda_tree.leaf_specs, expected.tree.leaf_specs, strict=True):
+        np.testing.assert_array_equal(actual_spec, expected_spec)
+    np.testing.assert_array_equal(result.old_to_new_leaf, expected.old_to_new_leaf)
+    np.testing.assert_array_equal(result.new_from_old_leaf, expected.new_from_old_leaf)
+    np.testing.assert_allclose(result.sigma.cpu(), expected.sigma, rtol=1e-6)
+    np.testing.assert_allclose(result.color.cpu(), expected.color, rtol=1e-6)
+    torch.testing.assert_close(result.sigma, reference.sigma, rtol=1e-6, atol=1e-7)
+    torch.testing.assert_close(result.color, reference.color, rtol=1e-6, atol=1e-7)
+    assert not result.sigma.requires_grad and not result.color.requires_grad
+
+    # Split and untouched rows are copies. Both positive weights and the equal-volume fallback are present.
+    merged = np.bincount(result.old_to_new_leaf[result.old_to_new_leaf >= 0], minlength=result.tree.num_leaves) == 8
+    copied = torch.as_tensor(~merged, device="cuda")
+    assert merged.sum() == 2
+    torch.testing.assert_close(result.sigma[copied], reference.sigma[copied], rtol=0, atol=0)
+    torch.testing.assert_close(result.color[copied], reference.color[copied], rtol=0, atol=0)
+
+    with pytest.raises(ValueError, match="max_leaf_growth"):
+        svo.refine_octree(cuda_tree, cuda_sigma, cuda_color, leaf_scores=cuda_scores,
+                           backend="gpu", **(options | {"growth_policy": "error"}))
+
+
+@pytest.mark.parametrize("backend", ["reference", "gpu"])
+def test_refinement_rejects_remapped_payload_rows(backend) -> None:
+    tree = svo.Octree.from_leaf_specs(
+        np.array([[0, 0, 0], [1, 0, 0]], dtype=np.int32), np.ones(2, dtype=np.int32),
+        np.array([1, 0], dtype=np.int32), max_depth=1,
+    )
+    with pytest.raises(ValueError, match="identity leaf_payload_indices"):
+        svo.refine_octree(tree, np.zeros(2), np.zeros((2, 3)), split_threshold=1.0,
+                          prune_threshold=0.0, backend=backend)
+
+
+@pytest.mark.parametrize("prune_threshold", [-1.0, 0.1])
+def test_gpu_refinement_cuda_noop_and_all_pruned(prune_threshold) -> None:
+    torch = pytest.importorskip("torch")
+    if not svo.cuda_enabled() or not torch.cuda.is_available():
+        pytest.skip("CUDA extension and CUDA Torch are required")
+    tree = svo.Octree.full_grid(max_depth=3, leaf_depth=1)
+    sigma = np.zeros(tree.num_leaves, dtype=np.float32)
+    color = np.arange(tree.num_leaves * 3, dtype=np.float32).reshape(-1, 3)
+    options = dict(split_threshold=1.0, prune_threshold=prune_threshold)
+    expected = svo.refine_octree(tree, sigma, color, **options)
+    result = svo.refine_octree(
+        tree.to("cuda"), torch.as_tensor(sigma, device="cuda"), torch.as_tensor(color, device="cuda"),
+        backend="gpu", **options,
+    )
+    assert result.stats == expected.stats
+    assert result.cuda_tree.num_leaves == expected.tree.num_leaves
+    np.testing.assert_array_equal(result.old_to_new_leaf, expected.old_to_new_leaf)
+    np.testing.assert_array_equal(result.new_from_old_leaf, expected.new_from_old_leaf)
+    np.testing.assert_array_equal(result.sigma.cpu(), expected.sigma)
+    np.testing.assert_array_equal(result.color.cpu(), expected.color)

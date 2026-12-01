@@ -43,9 +43,23 @@ jobs:
       - name: Create Python environment
         run: uv venv .venv --python 3.10
       - name: Install CUDA-enabled editable package
-        run: uv pip install --python .venv/bin/python --reinstall --no-cache -e '.[test]' -C cmake.define.SVO_ENABLE_CUDA=ON
+        run: |
+          uv pip install --python .venv/bin/python --reinstall --no-cache \
+            --index https://download.pytorch.org/whl/cu128 \
+            -e '.[test,torch]' -C cmake.define.SVO_ENABLE_CUDA=ON
+      - name: Verify Python CUDA support
+        run: |
+          ./.venv/bin/python - <<'PY'
+          import svo
+          import torch
+
+          if not svo.cuda_enabled():
+              raise SystemExit("SVO extension was built without CUDA")
+          if not torch.cuda.is_available():
+              raise SystemExit("PyTorch cannot access a CUDA device")
+          PY
       - name: Run Python tests
-        run: ./.venv/bin/python -m pytest tests/python -q
+        run: ./.venv/bin/python -m pytest tests/python -q -rs
       - name: Upload CTest logs
         if: failure()
         uses: actions/upload-artifact@v4

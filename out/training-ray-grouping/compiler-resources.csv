@@ -1,0 +1,7 @@
+kernel,architecture,registers,stack_bytes,spill_store_bytes,spill_load_bytes
+count_render_intervals_kernel,sm_86,107,28224,0,0
+emit_render_intervals_kernel,sm_86,108,28224,0,0
+render_volume_backward_from_intervals_kernel,sm_86,38,0,0,0
+render_volume_backward_kernel,sm_86,104,60992,0,0
+render_volume_from_intervals_kernel,sm_86,31,0,0,0
+render_volume_kernel,sm_86,113,28224,0,0

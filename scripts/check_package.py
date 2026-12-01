@@ -34,7 +34,8 @@ def _check_wheel_contents(wheel: Path, version: str, *, for_pypi: bool) -> None:
         wheel_metadata = parser.parsebytes(archive.read(metadata))
         tags = parser.parsebytes(archive.read(metadata.replace("/METADATA", "/WHEEL"))).get_all("Tag", [])
 
-    if wheel_metadata["Name"] != "sparse-voxel-octree" or wheel_metadata["Version"] != version:
+    if (wheel_metadata["Name"] != "sparse-voxel-octree"
+            or wheel_metadata["Version"] != version or wheel.name.split("-")[1] != version):
         raise AssertionError(f"{wheel.name} metadata does not match the source distribution")
     python, abi, platform = wheel.stem.rsplit("-", 3)[-3:]
     expected_tags = {f"{python}-{abi}-{tag}" for tag in platform.split(".")}
@@ -81,6 +82,8 @@ def _check_sdist_contents(sdist: Path) -> str:
             raise AssertionError(f"sdist is missing {suffix}")
     if not version:
         raise AssertionError("sdist is missing the Version metadata field")
+    if sdist.name != f"sparse_voxel_octree-{version}.tar.gz":
+        raise AssertionError(f"{sdist.name} does not match the source distribution version {version}")
     return version
 
 
@@ -110,35 +113,35 @@ def _create_venv(env_dir: Path) -> None:
     venv.EnvBuilder(with_pip=True).create(env_dir)
 
 
-def _install_wheel(venv_python: Path, wheel: Path) -> None:
+def _install_artifact(venv_python: Path, artifact: Path, cwd: Path) -> None:
     uv = shutil.which("uv")
     if uv is not None:
         subprocess.run(
-            [uv, "pip", "install", "--python", str(venv_python), str(wheel)],
+            [uv, "pip", "install", "--python", str(venv_python), str(artifact)],
             check=True,
-            cwd=ROOT,
+            cwd=cwd,
             env=_uv_env(),
         )
         return
 
-    subprocess.run([str(venv_python), "-m", "pip", "install", str(wheel)], check=True, cwd=ROOT)
+    subprocess.run([str(venv_python), "-m", "pip", "install", str(artifact)], check=True, cwd=cwd)
 
 
-def _installed_smoke() -> None:
+def _installed_smoke(expected_version: str | None) -> None:
     import numpy as np
 
     import svo
 
     assert "torch" not in sys.modules and "triton" not in sys.modules
     assert Path(svo.__file__).is_relative_to(sys.prefix), svo.__file__
+    assert svo.__version__
+    if expected_version is not None:
+        assert svo.__version__ == expected_version, (svo.__version__, expected_version)
     with tempfile.TemporaryDirectory(prefix="svo-smoke-") as tmp:
         _check_installed_package(svo, np, Path(tmp))
 
 
 def _check_installed_package(svo, np, cwd: Path) -> None:
-
-    assert isinstance(svo.__version__, str)
-    assert svo.__version__
     info = svo.build_info()
     assert isinstance(info["cuda_enabled"], bool)
     assert isinstance(info["core_version"], str)
@@ -202,12 +205,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist-dir", type=Path, default=ROOT / "dist")
     parser.add_argument("--skip-install", action="store_true", help="Only inspect contents and metadata.")
-    parser.add_argument("--for-pypi", action="store_true", help="Require a public version and manylinux x86_64 wheels.")
+    parser.add_argument(
+        "--skip-wheel-install", action="store_true",
+        help="Install only the sdist when each wheel has already passed its own install test.",
+    )
+    parser.add_argument(
+        "--for-upload", "--for-pypi", action="store_true",
+        help="Require a public version and manylinux x86_64 wheels.",
+    )
     parser.add_argument("--installed", action="store_true", help="Smoke-test the package in the current environment.")
+    parser.add_argument("--expected-version", help="Check the installed package against this artifact version.")
     args = parser.parse_args()
 
     if args.installed:
-        _installed_smoke()
+        _installed_smoke(args.expected_version)
         return
 
     dist_dir = args.dist_dir.resolve()
@@ -217,19 +228,25 @@ def main() -> None:
         parser.error("expected at least one wheel and exactly one sdist in --dist-dir")
     (sdist,) = sdists
     version = _check_sdist_contents(sdist)
-    if args.for_pypi and "+" in version:
+    if args.for_upload and "+" in version:
         parser.error("PyPI release artifacts require a version without a local suffix")
 
     for wheel in wheels:
-        _check_wheel_contents(wheel, version, for_pypi=args.for_pypi)
-        if not args.skip_install:
+        _check_wheel_contents(wheel, version, for_pypi=args.for_upload)
+
+    if not args.skip_install:
+        artifacts = [sdist] if args.skip_wheel_install else [*wheels, sdist]
+        for artifact in artifacts:
             with tempfile.TemporaryDirectory(prefix="svo-package-") as tmp:
                 tmpdir = Path(tmp)
                 env_dir = tmpdir / "venv"
                 _create_venv(env_dir)
                 python = _venv_python(env_dir)
-                _install_wheel(python, wheel)
-                subprocess.run([str(python), "-I", __file__, "--installed"], check=True, cwd=tmpdir)
+                _install_artifact(python, artifact, tmpdir)
+                subprocess.run(
+                    [str(python), "-I", __file__, "--installed", "--expected-version", version],
+                    check=True, cwd=tmpdir,
+                )
 
     print(f"package artifacts ok: {', '.join(artifact.name for artifact in [sdist, *wheels])}")
 
