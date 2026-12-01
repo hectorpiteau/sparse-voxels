@@ -77,3 +77,22 @@ Render benchmarks require `sigma` with shape `(P,)` and `color` with shape
 - Compression, memory mapping, checksums, optimizer state, and arbitrary payload
   dtypes are deferred.
 - Saving CUDA tensors copies payload data to CPU because file I/O is host-side.
+
+## BrickGrid scenes
+
+Use `.svb` for a standalone brick grid. Version 1 uses little-endian binary
+storage for the root bounds, depth, one selected directory, packed run
+buffers, and optional named FP32 payloads. Opening the file validates the
+packed topology before any requested CUDA upload.
+The reader checks the format version. Layout changes require a new format
+version. The v1 byte layout is preserved by internal refactors.
+
+```bash
+python -m svo.convert_brick_grid model.svo model.svb --directory direct
+```
+
+Conversion uses the source octree's leaf specifications and preserves its
+payload row IDs. A descriptor-only scene with missing leaf specifications
+must be rebuilt with leaf specs before conversion. See the
+[BrickGrid Python API](python-api.md#brickgrid) for direct construction and
+save/load examples.

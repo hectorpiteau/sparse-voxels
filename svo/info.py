@@ -58,6 +58,27 @@ def _torch_info() -> dict[str, Any]:
     }
 
 
+def _brick_grid_cuda_info(torch_info: dict[str, Any]) -> dict[str, object]:
+    triton_version = _optional_version("triton")
+    reason = None
+    if not torch_info["torch_available"]:
+        reason = "PyTorch is unavailable"
+    elif not torch_info["torch_cuda_available"] or not torch_info["torch_cuda_version"]:
+        reason = "PyTorch cannot access an NVIDIA CUDA device"
+    elif triton_version is None:
+        reason = "Triton is unavailable"
+    else:
+        import torch
+
+        if torch.cuda.get_device_capability() < (8, 0):
+            reason = "the current device has NVIDIA compute capability below 8.0"
+    return {
+        "triton_version": triton_version,
+        "brick_grid_cuda_available": reason is None,
+        "brick_grid_cuda_unavailable_reason": reason,
+    }
+
+
 def build_info() -> dict[str, object]:
     torch = _torch_info()
     return {
@@ -71,6 +92,7 @@ def build_info() -> dict[str, object]:
         "machine": platform.machine(),
         "numpy_version": _optional_version("numpy"),
         **torch,
+        **_brick_grid_cuda_info(torch),
         "torch_cuda_interop_available": cuda_enabled() and bool(torch["torch_cuda_available"]),
     }
 
@@ -100,6 +122,10 @@ def main() -> None:
     if "torch_import_error" in info:
         print(f"torch import error: {info['torch_import_error']}")
     print(f"torch CUDA interop available: {_yes_no(info['torch_cuda_interop_available'])}")
+    print(f"Triton version: {info['triton_version']}")
+    print(f"BrickGrid CUDA available: {_yes_no(info['brick_grid_cuda_available'])}")
+    if info["brick_grid_cuda_unavailable_reason"]:
+        print(f"BrickGrid CUDA unavailable: {info['brick_grid_cuda_unavailable_reason']}")
 
 
 if __name__ == "__main__":

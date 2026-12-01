@@ -35,12 +35,11 @@ upload:
 ```bash
 dist_dir=$(mktemp -d)
 SETUPTOOLS_SCM_OVERRIDES_FOR_SPARSE_VOXEL_OCTREE='{local_scheme = "no-local-version"}' \
-  uv build --python 3.10 --no-sources --out-dir "$dist_dir/raw"
-uv tool run --python 3.12 --with patchelf auditwheel repair \
-  --wheel-dir "$dist_dir" "$dist_dir"/raw/*.whl
-mv "$dist_dir"/raw/*.tar.gz "$dist_dir/"
+  uv build --python 3.10 --sdist --no-sources --out-dir "$dist_dir"
+uvx --from cibuildwheel==4.3.5 cibuildwheel \
+  "$dist_dir"/*.tar.gz --output-dir "$dist_dir"
 uv run --no-project --python 3.10 python scripts/check_package.py \
-  --dist-dir "$dist_dir" --for-upload
+  --dist-dir "$dist_dir" --for-upload --skip-wheel-install
 uv tool run --python 3.12 twine check --strict "$dist_dir"/*.whl "$dist_dir"/*.tar.gz
 ```
 
@@ -56,10 +55,10 @@ The PyPI wheel is Python-runtime-only. It contains:
 It does not contain C++ headers, GLM headers, CMake package files, or the static
 C++ library. C++ users should build/install from source with CMake.
 
-The publishing workflow builds a CPU wheel for CPython 3.10 on Linux x86_64.
-`auditwheel` determines the manylinux compatibility tag from the built
-extension. For other supported Python versions, use the sdist with a local
-compiler.
+The publishing workflow builds CPU wheels for CPython 3.10–3.12 on Linux
+x86_64 from the source distribution. cibuildwheel uses auditwheel to repair
+each wheel and runs an installed CPU smoke test. The package checker also
+builds and tests a separate install from the source distribution.
 
 ## Versioning
 
@@ -87,18 +86,19 @@ Pull requests run:
 - CPU CMake tests.
 - Wheel/sdist build and package smoke.
 
-CUDA CI is optional and uses a self-hosted runner labeled `self-hosted`, `linux`,
-`x64`, and `cuda`. Dispatch it manually or label a pull request `gpu-ci`.
-The runner needs a CUDA toolkit with `nvcc` and an NVIDIA driver and GPU that
-support both the toolkit and the CUDA 12.8 PyTorch wheel. The job checks that
-both the extension and PyTorch can use CUDA before running Python tests.
+Dispatch CUDA CI manually or label a pull request `gpu-ci`. The native Octree
+job requires `nvcc` and verifies that the extension and PyTorch can use CUDA.
+The separate BrickGrid job tests both directory layouts from an installed
+CPU wheel using the [tested CUDA runtime](installation.md#install-an-existing-wheel).
+Both jobs use a self-hosted runner labeled `linux`, `x64`, and `cuda`. The
+publishing workflow runs the BrickGrid GPU check on the CPython 3.10 release
+wheel before either upload job.
 
 Publishing uses PyPI Trusted Publishing through GitHub Actions environments:
 
-- `testpypi` for manual TestPyPI publishing from a selected ref. The build uses
-  the public part of the Git-derived version. Select a ref with a version that
-  is still available on TestPyPI.
-- `pypi` for PyPI publishing when a `v*` tag is pushed.
+- `testpypi` for manual TestPyPI publishing from a selected ref. Supply an unused
+  `X.Y.Z.devN` version.
+- `pypi` for PyPI publishing when a `v*` tag is pushed. The tag supplies the version.
 
 Each index needs its own trusted publisher for
 `hectorpiteau/sparse-voxels`, workflow `publish.yml`, and the corresponding

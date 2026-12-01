@@ -1,19 +1,38 @@
 # Installation
 
-This page shows the currently supported install paths first, then the commands
-to build, test, and diagnose the package locally. The project is CPU-wheel-first
-today; CUDA is supported through source builds.
+The published package contains the CPU native extension. It supports host
+BrickGrid workflows with NumPy and can render BrickGrid scenes through the
+optional CUDA Torch and Triton runtime.
 
 ## Compatibility Matrix
 
 | Platform | Python | CUDA | Torch | Wheel variant | Status |
 | --- | --- | --- | --- | --- | --- |
-| Linux x86_64 | 3.10 | none | optional CPU | CPU wheel | tested locally |
-| Linux x86_64 | 3.11, 3.12 | none | optional CPU | CPU wheel | expected-supported |
-| Linux x86_64 | 3.10-3.12 | local CUDA 12.x toolkit | optional CUDA Torch matching local runtime | source build | expected-supported |
-| Linux x86_64 | 3.10-3.12 | CUDA 12.x runtime | CUDA Torch | CUDA wheel | deferred |
-| Windows x86_64 | 3.10-3.12 | none or CUDA 12.x | optional | wheel | deferred |
-| macOS | 3.10-3.12 | unsupported | optional CPU | CPU wheel | deferred |
+| Linux x86_64, glibc 2.28+ | 3.10–3.12 | none | none | manylinux CPU wheel | Octree CPU, BrickGrid host |
+| Linux x86_64, glibc 2.28+ | 3.10 | NVIDIA compute capability 8.0+, driver for CUDA 12.8 | Torch 2.11.0+cu128, Triton 3.6.0 | same CPU wheel | BrickGrid CUDA release check |
+| Linux x86_64 | 3.10–3.12 | CUDA 12.x toolkit and compatible driver | optional CUDA Torch | source build | native Octree CUDA |
+
+## Install an existing wheel
+
+Host build, query, and scene I/O use the base package:
+
+```bash
+python -m pip install sparse-voxel-octree
+```
+
+For BrickGrid CUDA rendering, install the tested CUDA build of PyTorch first
+and then install the BrickGrid extra:
+
+```bash
+python -m pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install 'sparse-voxel-octree[bricks]'
+python -m svo.info
+```
+
+The extra declares the supported Torch 2.11 and Triton 3.6 series on Linux
+x86_64. The release check uses the exact pair above on Python 3.10. The Torch
+wheel supplies the CUDA runtime for this path. Install a compatible NVIDIA
+driver and confirm `BrickGrid CUDA available: yes` in the diagnostics.
 
 ## Requirements
 
@@ -39,7 +58,11 @@ Optional extras:
 ```bash
 uv sync --extra viewer
 uv sync --extra lint
+uv sync --extra bricks
 ```
+
+The `bricks` extra is for [CUDA BrickGrid rendering](pytorch-rendering.md#brickgrid-rendering).
+The default package includes CPU BrickGrid build, query, and scene I/O.
 
 ## CPU Wheel Build
 
@@ -90,6 +113,6 @@ cmake -S . -B build-cuda \
 python -m svo.info
 ```
 
-Expected fields include package version, C++ core version, extension path, CUDA
-compiled flag, Python/platform details, NumPy version, Torch availability, Torch
-CUDA version, and CUDA device count.
+The report shows whether the native extension was built with CUDA, whether
+Octree CUDA Torch interop is available, and whether BrickGrid CUDA is available.
+It includes the Torch and Triton versions and reports why BrickGrid CUDA is unavailable.

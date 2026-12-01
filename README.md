@@ -162,7 +162,7 @@ Render a sparse sphere with sinusoidal color payloads:
 ./.venv/bin/python examples/python/forward_render.py --device auto --output docs/assets/forward_render.png
 ```
 
-![Forward render of a colored sparse sphere](docs/assets/forward_render.png)
+![Forward render of a colored sparse sphere](https://raw.githubusercontent.com/hectorpiteau/sparse-voxels/main/docs/assets/forward_render.png)
 
 Open the lightweight real-time viewer:
 
@@ -173,9 +173,10 @@ UV_CACHE_DIR=/tmp/uv-cache uv sync --extra viewer
 ./.venv/bin/python examples/python/realtime_viewer.py --device cuda --scene outputs/nerf_octree/model.svo
 ```
 
-The viewer orbits around `(0, 0, 0)` with left-click drag, zooms with the mouse
-wheel, resets with `R`, and exits with `Q` or `Esc`. FPS and frame time are
-displayed in the window.
+The viewer orbits with left-click drag, zooms with the mouse wheel, resets
+with `R`, and exits with `Q` or `Esc`. Use `--backend bricks --scene scene.svb`
+to open a [standalone brick scene](docs/python-api.md#convert-and-save-a-scene)
+with CUDA Torch and Triton.
 
 More examples are listed in [docs/examples.md](docs/examples.md).
 

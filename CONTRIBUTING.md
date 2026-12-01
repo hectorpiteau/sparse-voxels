@@ -52,6 +52,8 @@ reporting build or device-specific behavior.
   external arrays, tensors, or user-managed buffers.
 - Put important algorithms in the C++/CUDA core rather than implementing them
   only in Python.
+- BrickGrid uses NumPy for host topology and Triton for CUDA rendering. Keep
+  both implementations aligned with the shared packed layout and file format.
 - Make ownership explicit for host memory, device memory, NumPy arrays, and
   Torch tensors. Borrowed memory must remain alive for as long as it is used.
 - Preserve device locality on CUDA hot paths; avoid implicit host transfers and

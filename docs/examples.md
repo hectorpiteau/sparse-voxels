@@ -1,8 +1,6 @@
 # Examples
 
-This page lists runnable examples that currently exist in the repository. More
-specialized scripts, such as payload optimization and explicit CPU/CUDA parity
-examples, are still planned.
+This page lists runnable examples in the repository.
 
 ## Point Query
 
@@ -46,9 +44,21 @@ Useful options:
 ./.venv/bin/python examples/python/realtime_viewer.py --device cuda --scene outputs/nerf_octree/model.svo
 ```
 
+The viewer defaults to the Octree backend. Use `--backend bricks` to open a
+standalone `.svb` or convert a `.svo` scene in memory. Brick rendering requires
+CUDA. Scene files need FP32 `sigma` and `color` payloads.
+
+```bash
+uv sync --extra viewer --extra bricks
+./.venv/bin/python examples/python/realtime_viewer.py --backend bricks --scene scene.svb
+```
+
+See [Convert and save a scene](python-api.md#convert-and-save-a-scene) to create
+a standalone file from an octree.
+
 Controls:
 
-- Left-click drag: orbit around `(0, 0, 0)`.
+- Left-click drag orbits around the scene. Brick scenes use the center of their root bounds.
 - Mouse wheel: zoom.
 - `R`: reset camera.
 - `Q` or `Esc`: exit.
@@ -65,8 +75,13 @@ Optimizes density/color payloads from calibrated Blender/NeRF images, refines
 the Octree8 topology between optimization phases, writes debug PNGs, and can
 save the final scene as a `.svo` file for the viewer or benchmarks.
 
-## Planned Examples
+## Brick Payload Optimization
 
-- Optimize density/color payloads with a PyTorch loss.
-- Compare CPU and CUDA outputs in one short script.
-- Render brick payloads after the brick layout is implemented.
+```bash
+uv sync --extra bricks
+./.venv/bin/python examples/python/optimize_brick_payloads.py --output fitted.svb
+```
+
+Fits density and RGB to synthetic ray observations using CUDA Torch. The script
+prints the loss before and after optimization and saves the fitted payloads to
+an optional standalone scene for the viewer.

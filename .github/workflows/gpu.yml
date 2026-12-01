@@ -12,6 +12,10 @@ env:
   UV_CACHE_DIR: /tmp/uv-cache
 
 jobs:
+  brick-wheel:
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'gpu-ci')
+    uses: ./.github/workflows/brick-wheel-gpu.yml
+
   cuda-tests:
     name: CUDA tests
     if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.labels.*.name, 'gpu-ci')
