@@ -75,17 +75,6 @@ Optimizes density/color payloads from calibrated Blender/NeRF images, refines
 the Octree8 topology between optimization phases, writes debug PNGs, and can
 save the final scene as a `.svo` file for the viewer or benchmarks.
 
-## Brick Payload Optimization
-
-```bash
-uv sync --extra bricks
-./.venv/bin/python examples/python/optimize_brick_payloads.py --output fitted.svb
-```
-
-Fits density and RGB to synthetic ray observations using CUDA Torch. The script
-prints the loss before and after optimization and saves the fitted payloads to
-an optional standalone scene for the viewer.
-
 ## Matched-view Lego evaluation
 
 Compare two trained Blender/NeRF checkpoints with FP32 `sigma` and `color`
@@ -128,3 +117,14 @@ are reported across all views.
 Reported CUDA memory peaks cover the paired PyTorch allocations, including
 both scenes' tensors. Octree topology allocated by native CUDA code lies
 outside those counters.
+
+## Brick Payload Optimization
+
+```bash
+uv sync --extra bricks
+./.venv/bin/python examples/python/optimize_brick_payloads.py --output fitted.svb
+```
+
+Fits density and RGB to synthetic ray observations using CUDA Torch. The script
+prints the loss before and after optimization and saves the fitted payloads to
+an optional standalone scene for the viewer.
