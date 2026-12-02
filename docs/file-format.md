@@ -96,3 +96,22 @@ payload row IDs. A descriptor-only scene with missing leaf specifications
 must be rebuilt with leaf specs before conversion. See the
 [BrickGrid Python API](python-api.md#brickgrid) for direct construction and
 save/load examples.
+
+### RGB24 BrickGrid inference archives
+
+An `.svbr` version 1 file has an 18-byte little-endian header, a complete
+sigma-only `.svb` v1 file, and a compact RGB body.
+
+| Header field | Type | Value |
+| --- | --- | --- |
+| Magic | 8 bytes | ASCII `SVO-SVBR` |
+| Version | uint16 | 1 |
+| Embedded size | uint64 | Byte count of the embedded `.svb` |
+
+The embedded grid has exactly one payload, `sigma`, with shape `(P,)`, where
+`P` is the grid's payload row count. The RGB body has exactly `3 * P` bytes in
+payload row order, with red, green, and blue channels in that order. There
+is no padding. Encoding multiplies each normalized FP32 channel by 255 and
+rounds to the nearest integer with ties to even. Decoding maps byte values
+linearly to `[0, 1]`. Open and save archives through
+[the RGB24 Python API](python-api.md#rgb24-inference).

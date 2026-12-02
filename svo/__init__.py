@@ -17,6 +17,7 @@ from .payload import gather_payload
 from .refinement import RefinementResult, refine_octree
 from .regularization import VoxelAdjacency, build_voxel_adjacency, voxel_neighbor_loss
 from .rendering import ray_color_consistency_loss, render_volume
+from .rgb24_brick_grid import RGB24BrickGrid, load_rgb24_brick_grid, save_rgb24_brick_grid
 from .serialization import LoadedSvo, load, save
 
 if TYPE_CHECKING:
@@ -34,6 +35,7 @@ __all__ = [
     "LoadedSvo",
     "Octree",
     "RefinementResult",
+    "RGB24BrickGrid",
     "ValidationError",
     "VolumeRenderer",
     "VoxelAdjacency",
@@ -42,9 +44,11 @@ __all__ = [
     "gather_payload",
     "load",
     "load_brick_grid",
+    "load_rgb24_brick_grid",
     "sample_trilinear",
     "save",
     "save_brick_grid",
+    "save_rgb24_brick_grid",
     "refine_octree",
     "render_volume",
     "ray_color_consistency_loss",

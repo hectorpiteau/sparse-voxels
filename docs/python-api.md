@@ -214,3 +214,39 @@ are a `CudaBrickGrid` and Torch tensors on the selected device.
 
 See [PyTorch rendering](pytorch-rendering.md#brickgrid-rendering) for CUDA
 usage and [Examples](examples.md#realtime-viewer) for opening the scene.
+
+### RGB24 inference
+
+For a fixed scene with normalized RGB, use `RGB24BrickGrid` to store each
+payload row's color in three bytes on disk and on CUDA. It keeps topology
+and FP32 sigma byte-exact. The CUDA renderer decodes colors during traversal
+and returns RGB, depth, and opacity without gradients.
+
+```python
+import svo
+
+source = svo.load_brick_grid("scene.svb")
+scene = svo.RGB24BrickGrid.from_rgb(source.grid, source.payloads["sigma"], source.payloads["color"])
+svo.save_rgb24_brick_grid("scene.svbr", scene)
+
+model = svo.load_rgb24_brick_grid("scene.svbr", device="cuda:0")
+# Both ray tensors are contiguous FP32 on cuda:0, shaped (N, 3) or (H, W, 3).
+rgb, depth, opacity = model.render(origins, directions, background_color=(1, 1, 1))
+```
+
+Encoding takes one FP32 sigma and three finite FP32 color components in
+`[0, 1]` per payload row. NumPy arrays and Torch tensors are accepted. Torch
+inputs are detached and copied to CPU as needed. The host scene owns
+read-only copies of sigma and RGB24. Use `scene.decode_rgb()` to inspect
+the quantized color as a new NumPy FP32 array.
+
+Archive creation and loading on CPU only require NumPy. CUDA rendering uses
+the [BrickGrid Torch and Triton dependencies](pytorch-rendering.md#brickgrid-rendering).
+`scene.to("cuda:0")` uploads the compact scene, and `model.to("cpu")` copies it
+back for inspection or saving. Render uses the model device's current
+PyTorch stream. Order producers on other streams before rendering or copying
+between devices. Render options match `CudaBrickGrid.render`.
+
+See the [.svbr file layout](file-format.md#rgb24-brickgrid-inference-archives).
+Run `python benchmarks/python/brickgrid_rgb24_benchmark.py --help` for the
+source benchmark.
