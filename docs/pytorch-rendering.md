@@ -99,6 +99,30 @@ reuses the saved interval buffers in backward. Gradients still flow only through
 mode. `render_strategy="auto"` currently maps to direct traversal until
 benchmark data supports a heuristic.
 
+The interval budget applies to each ray batch. Pass it when creating the
+CUDA renderer to try bounded emission.
+
+```python
+renderer = svo.VolumeRenderer(
+    cuda_tree,
+    render_strategy="intervals",
+    bounded_interval_capacity=819_200,
+)
+```
+
+`svo.render_volume` accepts the same keyword. The capacity is a non-negative
+32-bit unsigned integer measured in interval slots. Choose it for the expected
+total across the batch. The emitter reserves 20 bytes per slot, plus up to
+32 MiB of temporary GPU staging per build. Saved compositing state uses
+another 8 bytes per emitted interval, with 8 bytes of metadata per ray.
+Active graphs own their buffers independently.
+
+If a ray needs more than 256 intervals or the batch exceeds the supplied
+capacity, the renderer discards the attempt and rebuilds the exact intervals.
+Overflow pays for the attempted traversal and the exact build. Leaving the
+capacity unset selects the exact count/scan/emit path. Bounded emission supports
+Octree8 and Wide4 with the same gradient scope as exact intervals.
+
 ## Transfer Policy
 
 For hot paths, keep the tree and tensors on CUDA:

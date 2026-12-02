@@ -694,3 +694,147 @@ def test_volume_renderer_torch_cuda_tiny_optimization_reduces_loss_when_availabl
     final_loss = loss_value().detach()
 
     assert final_loss < initial_loss * 0.7
+
+
+@pytest.mark.parametrize("branching", ["octree8", "wide4"])
+@pytest.mark.parametrize(("capacity", "used_bounded"), [(3, False), (4, True), (7, True)])
+def test_bounded_intervals_capacity(branching, capacity, used_bounded):
+    torch = _torch_cuda()
+    if branching == "octree8":
+        # The forward ray clips a coarse leaf, then visits a fine leaf.
+        host = svo.Octree.from_leaf_specs(
+            np.array([[0, 0, 0], [8, 0, 0]], dtype=np.int32),
+            np.array([2, 4], dtype=np.int32),
+            np.array([1, 0], dtype=np.int32),
+            max_depth=4,
+        )
+    else:
+        host = svo.Octree.from_voxels(
+            np.array([[2, 0, 0], [8, 0, 0]], dtype=np.int32),
+            max_depth=4,
+            branching="wide4",
+        )
+    tree = host.to("cuda")
+    origins = torch.tensor(
+        [[-1.0, 0.03, 0.04], [2.0, 0.03, 0.04], [-1.0, 0.8, 0.8], [-1.0, 0.03, 0.04]], device="cuda",
+    )
+    directions = torch.tensor(
+        [[2.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]], device="cuda",
+    )
+    sigma = torch.tensor([4., 1.], device="cuda")
+    color = torch.tensor([[.2, .4, .8], [.8, .5, .2]], device="cuda", requires_grad=True)
+    reference = tree._render_volume_intervals_torch(origins, directions, sigma, color, near_plane=1.1)
+    actual = tree._render_volume_intervals_torch(
+        origins, directions, sigma, color, near_plane=1.1, bounded_interval_capacity=capacity,
+    )
+    scratch = actual[3]
+    assert scratch.used_bounded_emitter is used_bounded
+    assert scratch.interval_count == 4
+    np.testing.assert_array_equal(scratch.counts_cpu(), [2, 2, 0, 0])
+    for result, expected in zip(actual[:3], reference[:3]):
+        torch.testing.assert_close(result, expected)
+    target = torch.full((4, 3), 0.3, device="cuda")
+    expected = svo.ray_color_consistency_loss(reference[3], color, target)
+    loss = svo.ray_color_consistency_loss(scratch, color, target)
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(torch.autograd.grad(loss, color)[0], torch.autograd.grad(expected, color)[0])
+
+
+@pytest.mark.parametrize(("interval_count", "used_bounded"), [(256, True), (257, False)])
+def test_bounded_intervals_per_ray_limit(interval_count, used_bounded):
+    torch = _torch_cuda()
+    coords = np.zeros((interval_count, 3), dtype=np.int32)
+    coords[:, 0] = np.arange(interval_count)
+    tree = svo.Octree.from_voxels(coords, max_depth=9).to("cuda")
+    origins = torch.tensor([[-1., 0.001, 0.001]], device="cuda")
+    directions = torch.tensor([[1., 0., 0.]], device="cuda")
+    sigma = torch.ones(interval_count, device="cuda")
+    color = torch.ones((interval_count, 3), device="cuda")
+    *actual, workspace = tree._render_volume_intervals_torch(
+        origins, directions, sigma, color, bounded_interval_capacity=512,
+    )
+    assert workspace.used_bounded_emitter is used_bounded
+    assert workspace.interval_count == interval_count
+    expected = svo.render_volume(tree, origins, directions, sigma, color, render_strategy="intervals")
+    for result, reference in zip(actual, expected):
+        torch.testing.assert_close(result, reference)
+
+
+def test_bounded_intervals_reuses_staging_for_larger_batches():
+    torch = _torch_cuda()
+    tree = svo.Octree.from_voxels(np.array([[0, 0, 0]], dtype=np.int32), max_depth=0).to("cuda")
+    origins = torch.tensor([[-1.0, 0.3, 0.3]], device="cuda").repeat(8194, 1)
+    origins[8192, 1] = -1.0
+    origins[8193, 0] = 3.0
+    directions = torch.tensor([[1.0, 0.0, 0.0]], device="cuda").repeat(len(origins), 1)
+    directions[8193, 0] = -1.0
+    sigma = torch.ones(1, device="cuda")
+    color = torch.ones((1, 3), device="cuda")
+    *actual, workspace = tree._render_volume_intervals_torch(
+        origins, directions, sigma, color, bounded_interval_capacity=8193,
+    )
+    assert workspace.used_bounded_emitter
+    np.testing.assert_array_equal(workspace.counts_cpu(), [1] * 8192 + [0, 1])
+    expected = svo.render_volume(tree, origins, directions, sigma, color, render_strategy="intervals")
+    for result, reference in zip(actual, expected):
+        torch.testing.assert_close(result, reference)
+
+
+def test_bounded_intervals_zero_capacity_with_only_misses():
+    torch = _torch_cuda()
+    tree = svo.Octree.from_voxels(np.array([[0, 0, 0]], dtype=np.int32), max_depth=0).to("cuda")
+    origins = torch.tensor([[-1., -.3, .3]], device="cuda")
+    directions = torch.tensor([[1., 0., 0.]], device="cuda")
+    sigma = torch.ones(1, device="cuda")
+    color = torch.ones((1, 3), device="cuda")
+    *actual, workspace = tree._render_volume_intervals_torch(
+        origins, directions, sigma, color, bounded_interval_capacity=0,
+    )
+    assert workspace.used_bounded_emitter
+    assert workspace.interval_count == 0
+    expected = svo.render_volume(tree, origins, directions, sigma, color, render_strategy="intervals")
+    for result, reference in zip(actual, expected):
+        torch.testing.assert_close(result, reference)
+
+
+def test_bounded_intervals_keeps_overlapping_graphs_on_side_streams():
+    torch = _torch_cuda()
+    tree = svo.Octree.from_voxels(np.array([[0, 0, 0], [1, 0, 0]], dtype=np.int32), max_depth=1).to("cuda")
+    main = torch.cuda.current_stream()
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+
+    def render(index, capacity):
+        side = streams[index]
+        side.wait_stream(main)
+        with torch.cuda.stream(side):
+            origins = torch.tensor([[-1.0, 0.3, 0.4] if index == 0 else [2.0, 0.3, 0.4]], device="cuda")
+            directions = torch.tensor([[1.0 - 2.0 * index, 0.0, 0.0]], device="cuda")
+            sigma = torch.tensor([0.8, 2.0], device="cuda", requires_grad=True)
+            color = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], device="cuda", requires_grad=True)
+            renderer = svo.VolumeRenderer(tree, render_strategy="intervals", bounded_interval_capacity=capacity)
+            rgb, depth, opacity = renderer(origins, directions, sigma, color)
+            assert not depth.requires_grad
+            return rgb.square().sum() + opacity.square().sum(), (sigma, color)
+
+    for _ in range(2):
+        bounded = [render(index, 2) for index in range(2)]
+        exact = [render(index, None) for index in range(2)]
+        for index in (1, 0):
+            with torch.cuda.stream(streams[index]):
+                grads = torch.autograd.grad(*bounded[index])
+                expected = torch.autograd.grad(*exact[index])
+            main.wait_stream(streams[index])
+            for result, reference in zip(grads, expected):
+                torch.testing.assert_close(result, reference)
+
+
+def test_bounded_interval_capacity_validates_strategy_and_range():
+    with pytest.raises(ValueError, match="requires render_strategy"):
+        svo.render_volume(None, None, None, None, None, bounded_interval_capacity=0)
+    for capacity in (-1, 2**32):
+        with pytest.raises(ValueError, match="must be in the range"):
+            svo.render_volume(
+                None, None, None, None, None, render_strategy="intervals", bounded_interval_capacity=capacity,
+            )
+    with pytest.raises(TypeError):
+        svo.render_volume(None, None, None, None, None, render_strategy="intervals", bounded_interval_capacity=1.5)

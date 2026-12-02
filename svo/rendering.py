@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from math import inf
+from operator import index
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -45,6 +46,17 @@ def _normalize_render_strategy(render_strategy: str) -> str:
     if strategy not in {"direct", "intervals"}:
         raise ValueError("render_strategy must be 'direct', 'intervals', or 'auto'")
     return strategy
+
+
+def _normalize_bounded_interval_capacity(capacity: int | None, strategy: str) -> int | None:
+    if capacity is None:
+        return None
+    if strategy != "intervals":
+        raise ValueError("bounded_interval_capacity requires render_strategy='intervals'")
+    capacity = index(capacity)
+    if not 0 <= capacity <= 0xFFFFFFFF:
+        raise ValueError("bounded_interval_capacity must be in the range [0, 4294967295]")
+    return capacity
 
 
 def _normalize_ray_color_loss(loss: str) -> str:
@@ -139,6 +151,7 @@ class _RenderVolumeFunction:
         enable_empty_space_skipping: bool,
         render_strategy: str,
         coarse_occupancy: Any | None,
+        bounded_interval_capacity: int | None = None,
     ) -> tuple[Any, Any, Any]:
         import torch
 
@@ -159,6 +172,7 @@ class _RenderVolumeFunction:
                         early_stop_transmittance,
                         False,
                         enable_empty_space_skipping,
+                        bounded_interval_capacity,
                     )
                 else:
                     rgb, depth, opacity = tree._render_volume_torch(
@@ -268,6 +282,7 @@ def render_volume(
     enable_empty_space_skipping: bool = True,
     render_strategy: str = "direct",
     coarse_occupancy: Any | None = None,
+    bounded_interval_capacity: int | None = None,
 ) -> tuple[Any, Any, Any]:
     """Render leaf sigma/color payloads along ray batches.
 
@@ -277,12 +292,17 @@ def render_volume(
     strategies. Torch CUDA rendering supports autograd for ``sigma`` and
     ``color``. Depth is forward-only. Shapes are ``(N, 3)`` or ``(H, W, 3)``
     for rays, ``(P,)`` for ``sigma``, and ``(P, 3)`` for ``color``.
+
+    Set ``bounded_interval_capacity`` with ``render_strategy="intervals"`` to
+    try single-pass emission into a fixed number of interval slots. On
+    overflow, the CUDA octree renderer rebuilds the batch with exact intervals.
     """
 
     if store_aux:
         raise NotImplementedError("renderer aux buffers are not exposed; backward recomputes traversal")
 
     strategy = _normalize_render_strategy(render_strategy)
+    capacity = _normalize_bounded_interval_capacity(bounded_interval_capacity, strategy)
     if isinstance(tree, (BrickGrid, CudaBrickGrid)):
         if strategy == "intervals":
             raise NotImplementedError("BrickGrid supports render_strategy='direct' or 'auto'; intervals require an octree")
@@ -349,6 +369,7 @@ def render_volume(
             bool(enable_empty_space_skipping),
             strategy,
             coarse_occupancy,
+            capacity,
         )
 
     raise TypeError("renderer inputs must be all NumPy arrays or all Torch tensors")
