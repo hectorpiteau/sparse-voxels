@@ -9,6 +9,7 @@ NumPy arrays. CUDA hot paths use a CUDA-owned octree and CUDA Torch tensors.
 import svo
 
 svo.Octree
+svo.PackedSHScene
 svo.Camera
 svo.CameraIntrinsics
 svo.CameraConvention
@@ -130,6 +131,38 @@ CUDA-owned tree. `render_strategy="intervals"` is an experimental CUDA Torch
 path that saves compact interval buffers for backward reuse; CPU interval
 rendering is not implemented. `render_strategy="auto"` currently maps to
 `"direct"`.
+
+## Packed SH inference
+
+`PackedSHScene` quantizes fitted first-order spherical harmonics for direct
+CUDA rendering of an Octree8. Start with a CPU Octree8 and finite NumPy FP32
+arrays in payload order. Density has shape `(P,)`, base RGB logits have shape
+`(P, 3)`, and SH coefficients have shape `(P, 3, 3)` with axes XYZ and
+channels RGB. The renderer evaluates each leaf's color as
+`sigmoid(base + sum(coefficients * basis, axis=XYZ))`, with
+`basis = -sqrt(3 / (4*pi)) * normalize(ray_direction)` in world coordinates.
+
+```python
+scene = svo.PackedSHScene(tree, sigma, color_logits, sh_l1)
+scene.save("packed.svo")
+
+packed = svo.PackedSHScene.load("packed.svo").to("cuda")
+rgb, depth, opacity = packed.render(
+    origins, directions, background_color=(1.0, 1.0, 1.0)
+)
+```
+
+Upload once and reuse the CUDA scene. It owns the device topology, FP32
+density, packed words, and affine table. Pass contiguous FP32 Torch CUDA ray
+tensors of the same shape with last dimension 3, on the device used for upload.
+Outputs follow the ray batch shape and use the current PyTorch CUDA stream.
+When using multiple streams, establish dependencies for the ray producers and
+output consumers with the usual PyTorch stream waits.
+
+Packed rendering is forward-only. It supports the direct Octree8 traversal,
+near and far planes, background color, and early stopping. Coefficient fitting
+uses the original floating-point parameters. See the [packed file
+layout](file-format.md#packed-sh-inference-scenes).
 
 ## Adaptive Refinement
 

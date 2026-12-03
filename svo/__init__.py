@@ -13,6 +13,7 @@ from ._svo import BranchingMode, Camera, CameraConvention, CameraIntrinsics, Oct
 from .brick_grid import BrickGrid
 from .brick_serialization import LoadedBrickGrid, load_brick_grid, save_brick_grid
 from .interpolation import sample_trilinear
+from .packed_sh import PackedSHScene
 from .payload import gather_payload
 from .refinement import RefinementResult, refine_octree
 from .regularization import VoxelAdjacency, build_voxel_adjacency, voxel_neighbor_loss
@@ -33,6 +34,7 @@ __all__ = [
     "LoadedBrickGrid",
     "LoadedSvo",
     "Octree",
+    "PackedSHScene",
     "RefinementResult",
     "ValidationError",
     "VolumeRenderer",

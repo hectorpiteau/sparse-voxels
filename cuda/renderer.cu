@@ -5,6 +5,7 @@
 #include <string>
 #include <type_traits>
 
+#include <cuda_fp16.h>
 #include <cuda_runtime_api.h>
 #include <cub/cub.cuh>
 #include <math_constants.h>
@@ -217,19 +218,63 @@ __device__ void sort_candidates_device(StackEntryDevice* candidates, int count, 
   }
 }
 
+struct RgbAppearanceDevice {
+  const float* color;
+
+  __device__ RgbAppearanceDevice for_ray(const glm::vec3&) const noexcept { return *this; }
+
+  __device__ glm::vec3 at(std::size_t row) const noexcept {
+    const std::size_t i = row * 3u;
+    return {color[i], color[i + 1u], color[i + 2u]};
+  }
+};
+
+struct SHAppearanceDevice {
+  PackedSHDeviceView packed;
+  glm::vec3 basis{0.0f};
+
+  __device__ SHAppearanceDevice for_ray(const glm::vec3& direction) const noexcept {
+    // -sqrt(3 / (4*pi)) gives the normalized XYZ basis toward the camera.
+    return {packed, -0.4886025119029199f * direction};
+  }
+
+  template <int Field, int Shift, std::uint32_t Mask>
+  __device__ static float decode(std::uint32_t word, const std::uint32_t* block) noexcept {
+    const std::uint32_t bits = block[Field];
+    const float2 affine = __half22float2(__half2(__half2_raw{
+        static_cast<unsigned short>(bits), static_cast<unsigned short>(bits >> 16u)}));
+    return fmaf(static_cast<float>((word >> Shift) & Mask), affine.y, affine.x);
+  }
+
+  template <int Channel, int BaseShift, std::uint32_t BaseMask>
+  __device__ float shade(std::uint32_t word, const std::uint32_t* block) const noexcept {
+    const float base = decode<Channel, BaseShift, BaseMask>(word, block);
+    const float x = decode<Channel + 3, 14 + 2 * Channel, 3>(word, block);
+    const float y = decode<Channel + 6, 20 + 2 * Channel, 3>(word, block);
+    const float z = decode<Channel + 9, 26 + 2 * Channel, 3>(word, block);
+    const float logit = fmaf(z, basis.z, fmaf(y, basis.y, fmaf(x, basis.x, base)));
+    return 1.0f / (1.0f + expf(-logit));
+  }
+
+  __device__ glm::vec3 at(std::size_t row) const noexcept {
+    const std::uint32_t word = packed.words[row];
+    const auto* block = packed.affine + row / PackedSHDeviceView::kBlockRows * PackedSHDeviceView::kFields;
+    return {shade<0, 0, 31>(word, block), shade<1, 5, 31>(word, block), shade<2, 10, 15>(word, block)};
+  }
+};
+
+template <typename Appearance>
 __device__ void composite_leaf_device(
     const std::uint32_t* leaf_payload_indices,
     std::size_t num_leaves,
     const float* sigma,
-    const float* color,
+    const Appearance& appearance,
     std::size_t payload_rows,
     const StackEntryDevice& segment,
     float near_plane,
     float far_plane,
-    float early_stop_transmittance,
     TraversalStats* stats,
     AccumulatorDevice& accum) noexcept {
-  (void)early_stop_transmittance;
   if (segment.leaf_id < 0 || static_cast<std::size_t>(segment.leaf_id) >= num_leaves) {
     return;
   }
@@ -253,8 +298,7 @@ __device__ void composite_leaf_device(
 
   const float alpha = 1.0f - expf(-density * (t1 - t0));
   const float weight = accum.transmittance * alpha;
-  const std::size_t color_index = static_cast<std::size_t>(payload_index) * 3u;
-  const glm::vec3 leaf_color{color[color_index], color[color_index + 1u], color[color_index + 2u]};
+  const glm::vec3 leaf_color = appearance.at(payload_index);
   const float midpoint = 0.5f * (t0 + t1);
 
   accum.rgb += weight * leaf_color;
@@ -263,6 +307,7 @@ __device__ void composite_leaf_device(
   accum.transmittance *= 1.0f - alpha;
 }
 
+template <typename Appearance>
 __device__ void render_single_device(
     const NodeDescriptor* nodes,
     std::size_t num_nodes,
@@ -273,7 +318,7 @@ __device__ void render_single_device(
     const glm::vec3& origin,
     const glm::vec3& direction,
     const float* sigma,
-    const float* color,
+    const Appearance& appearance,
     std::size_t payload_rows,
     float near_plane,
     float far_plane,
@@ -288,6 +333,7 @@ __device__ void render_single_device(
     bool valid_direction = false;
     const glm::vec3 normalized_direction = normalize_or_zero_device(direction, valid_direction);
     if (valid_direction) {
+      const Appearance ray_appearance = appearance.for_ray(normalized_direction);
       float root_t_near = 0.0f;
       float root_t_far = 0.0f;
       if (intersect_aabb_device(root_bounds, origin, normalized_direction, root_t_near, root_t_far) &&
@@ -303,12 +349,11 @@ __device__ void render_single_device(
               leaf_payload_indices,
               num_leaves,
               sigma,
-              color,
+              ray_appearance,
               payload_rows,
               root_leaf,
               near_plane,
               far_plane,
-              early_stop_transmittance,
               stats,
               accum);
         } else {
@@ -325,12 +370,11 @@ __device__ void render_single_device(
                   leaf_payload_indices,
                   num_leaves,
                   sigma,
-                  color,
+                  ray_appearance,
                   payload_rows,
                   entry,
                   near_plane,
                   far_plane,
-                  early_stop_transmittance,
                   stats,
                   accum);
               continue;
@@ -444,12 +488,11 @@ __device__ void render_single_wide_device(
               leaf_payload_indices,
               num_leaves,
               sigma,
-              color,
+              RgbAppearanceDevice{color},
               payload_rows,
               root_leaf,
               near_plane,
               far_plane,
-              early_stop_transmittance,
               stats,
               accum);
         } else {
@@ -466,12 +509,11 @@ __device__ void render_single_wide_device(
                   leaf_payload_indices,
                   num_leaves,
                   sigma,
-                  color,
+                  RgbAppearanceDevice{color},
                   payload_rows,
                   entry,
                   near_plane,
                   far_plane,
-                  early_stop_transmittance,
                   stats,
                   accum);
               continue;
@@ -919,7 +961,7 @@ __device__ void render_single_coarse_device(
               origin,
               direction,
               sigma,
-              color,
+              RgbAppearanceDevice{color},
               payload_rows,
               near_plane,
               far_plane,
@@ -1446,6 +1488,7 @@ __global__ void render_volume_backward_kernel(
   }
 }
 
+template <typename Appearance>
 __global__ void render_volume_kernel(
     const NodeDescriptor* nodes,
     std::size_t num_nodes,
@@ -1457,7 +1500,7 @@ __global__ void render_volume_kernel(
     const glm::vec3* origins,
     const glm::vec3* directions,
     const float* sigma,
-    const float* color,
+    Appearance appearance,
     glm::vec3* rgb,
     float* depth,
     float* opacity,
@@ -1475,50 +1518,52 @@ __global__ void render_volume_kernel(
     return;
   }
 
-  if (coarse_occupancy_enabled_device(coarse_occupancy)) {
-    render_single_coarse_device(
-        nodes,
-        num_nodes,
-        leaf_payload_indices,
-        num_leaves,
-        max_depth,
-        AabbDevice{min_bound, max_bound},
-        coarse_occupancy,
-        origins[index],
-        directions[index],
-        sigma,
-        color,
-        payload_rows,
-        near_plane,
-        far_plane,
-        background_color,
-        early_stop_transmittance,
-        stats,
-        rgb[index],
-        depth[index],
-        opacity[index]);
-  } else {
-    render_single_device(
-        nodes,
-        num_nodes,
-        leaf_payload_indices,
-        num_leaves,
-        max_depth,
-        AabbDevice{min_bound, max_bound},
-        origins[index],
-        directions[index],
-        sigma,
-        color,
-        payload_rows,
-        near_plane,
-        far_plane,
-        background_color,
-        early_stop_transmittance,
-        stats,
-        rgb[index],
-        depth[index],
-        opacity[index]);
+  if constexpr (std::is_same_v<Appearance, RgbAppearanceDevice>) {
+    if (coarse_occupancy_enabled_device(coarse_occupancy)) {
+      render_single_coarse_device(
+          nodes,
+          num_nodes,
+          leaf_payload_indices,
+          num_leaves,
+          max_depth,
+          AabbDevice{min_bound, max_bound},
+          coarse_occupancy,
+          origins[index],
+          directions[index],
+          sigma,
+          appearance.color,
+          payload_rows,
+          near_plane,
+          far_plane,
+          background_color,
+          early_stop_transmittance,
+          stats,
+          rgb[index],
+          depth[index],
+          opacity[index]);
+      return;
+    }
   }
+  render_single_device(
+      nodes,
+      num_nodes,
+      leaf_payload_indices,
+      num_leaves,
+      max_depth,
+      AabbDevice{min_bound, max_bound},
+      origins[index],
+      directions[index],
+      sigma,
+      appearance,
+      payload_rows,
+      near_plane,
+      far_plane,
+      background_color,
+      early_stop_transmittance,
+      stats,
+      rgb[index],
+      depth[index],
+      opacity[index]);
 }
 
 __global__ void render_volume_wide_kernel(
@@ -2175,9 +2220,8 @@ void check_cuda_launch(cudaError_t result, const char* operation) {
   }
 }
 
-}  // namespace
-
-void render_volume_cuda(
+template <typename Appearance>
+void launch_octree_render(
     const NodeDescriptor* nodes,
     std::size_t num_nodes,
     const std::uint32_t* leaf_payload_indices,
@@ -2187,7 +2231,7 @@ void render_volume_cuda(
     const glm::vec3* origins,
     const glm::vec3* directions,
     const float* sigma,
-    const float* color,
+    Appearance appearance,
     glm::vec3* rgb,
     float* depth,
     float* opacity,
@@ -2207,9 +2251,6 @@ void render_volume_cuda(
   check_not_null(depth, count, "depth");
   check_not_null(opacity, count, "opacity");
   check_not_null(sigma, payload_rows, "sigma");
-  if (payload_rows != 0 && color == nullptr) {
-    throw ValidationError("color cannot be null when payload_rows is non-zero");
-  }
 
   if (count == 0) {
     return;
@@ -2233,7 +2274,7 @@ void render_volume_cuda(
       origins,
       directions,
       sigma,
-      color,
+      appearance,
       rgb,
       depth,
       opacity,
@@ -2247,6 +2288,60 @@ void render_volume_cuda(
       coarse_occupancy);
 
   check_cuda_launch(cudaGetLastError(), "render_volume_kernel launch");
+}
+
+}  // namespace
+
+void render_volume_cuda(
+    const NodeDescriptor* nodes,
+    std::size_t num_nodes,
+    const std::uint32_t* leaf_payload_indices,
+    std::size_t num_leaves,
+    int max_depth,
+    const RootBounds& root_bounds,
+    const glm::vec3* origins,
+    const glm::vec3* directions,
+    const float* sigma,
+    const float* color,
+    glm::vec3* rgb,
+    float* depth,
+    float* opacity,
+    std::size_t count,
+    std::size_t payload_rows,
+    const RenderOptions& options,
+    CudaStreamHandle stream) {
+  check_not_null(color, payload_rows, "color");
+  launch_octree_render(
+      nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, root_bounds, origins, directions, sigma,
+      RgbAppearanceDevice{color}, rgb, depth, opacity, count, payload_rows, options, stream);
+}
+
+void render_volume_packed_sh_cuda(
+    const NodeDescriptor* nodes,
+    std::size_t num_nodes,
+    const std::uint32_t* leaf_payload_indices,
+    std::size_t num_leaves,
+    int max_depth,
+    const RootBounds& root_bounds,
+    const glm::vec3* origins,
+    const glm::vec3* directions,
+    const float* sigma,
+    PackedSHDeviceView appearance,
+    glm::vec3* rgb,
+    float* depth,
+    float* opacity,
+    std::size_t count,
+    std::size_t payload_rows,
+    const RenderOptions& options,
+    CudaStreamHandle stream) {
+  if (options.coarse_occupancy != nullptr) {
+    throw ValidationError("packed SH does not support coarse occupancy");
+  }
+  check_not_null(appearance.words, payload_rows, "packed SH words");
+  check_not_null(appearance.affine, payload_rows, "packed SH affine parameters");
+  launch_octree_render(
+      nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, root_bounds, origins, directions, sigma,
+      SHAppearanceDevice{appearance}, rgb, depth, opacity, count, payload_rows, options, stream);
 }
 
 void render_volume_wide_cuda(
