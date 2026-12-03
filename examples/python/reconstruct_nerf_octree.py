@@ -18,10 +18,10 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import json
 import math
 import os
 import struct
+import sys
 import time
 import zlib
 from contextlib import nullcontext
@@ -33,13 +33,19 @@ import numpy as np
 
 import svo
 
+if not __package__:
+    sys.path.append(str(Path(__file__).resolve().parents[2]))
+
+from examples.python.nerf_helpers import (
+    NerfFrame,
+    camera_rays_from_blender,
+    composite_rgba_white,
+    image_to_uint8,
+    load_transforms,
+    psnr_from_mse,
+)
+
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-
-
-@dataclass(frozen=True)
-class NerfFrame:
-    image_path: Path
-    transform_matrix: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -210,16 +216,6 @@ def write_png_rgb(path: Path, image: np.ndarray) -> None:
     path.write_bytes(png)
 
 
-def composite_rgba_white(image: np.ndarray) -> np.ndarray:
-    rgb = image[..., :3]
-    alpha = image[..., 3:4]
-    return rgb * alpha + (1.0 - alpha)
-
-
-def psnr_from_mse(mse: float) -> float:
-    return -10.0 * math.log10(max(float(mse), 1.0e-12))
-
-
 def make_root_bounds(root_center: tuple[float, float, float] | list[float], root_size: float) -> np.ndarray:
     center = np.asarray(root_center, dtype=np.float32)
     if center.shape != (3,) or not np.all(np.isfinite(center)):
@@ -228,10 +224,6 @@ def make_root_bounds(root_center: tuple[float, float, float] | list[float], root
         raise ValueError("root_size must be finite and positive")
     half_extent = np.float32(root_size * 0.5)
     return np.stack([center - half_extent, center + half_extent]).astype(np.float32)
-
-
-def image_to_uint8(image: np.ndarray) -> np.ndarray:
-    return np.round(np.clip(image, 0.0, 1.0) * 255.0).astype(np.uint8)
 
 
 def _sample_flat_indices(total_count: int, sample_count: int, seed: int) -> np.ndarray:
@@ -328,67 +320,6 @@ def print_root_diagnostics(dataset: NerfDataset, root_bounds: np.ndarray, sample
         f"target_rgb_max={float(dataset.images.max()):.6g} "
         f"non_white_pixel_fraction={float(image_signal.mean()):.6f}"
     )
-
-
-def load_transforms(
-    data_dir: Path,
-    split: str,
-    *,
-    transforms_json: Path | None,
-    image_root: Path | None,
-    scene_scale: float,
-) -> tuple[float, list[NerfFrame]]:
-    if not math.isfinite(scene_scale) or scene_scale <= 0.0:
-        raise ValueError("scene_scale must be finite and positive")
-    transform_path = transforms_json if transforms_json is not None else data_dir / f"transforms_{split}.json"
-    root = image_root if image_root is not None else transform_path.parent
-    with transform_path.open("r", encoding="utf-8") as handle:
-        metadata = json.load(handle)
-    camera_angle_x = float(metadata["camera_angle_x"])
-    frames = []
-    for frame in metadata["frames"]:
-        relative_path = Path(frame["file_path"])
-        image_path = relative_path if relative_path.is_absolute() else root / relative_path
-        if image_path.suffix == "":
-            image_path = image_path.with_suffix(".png")
-        elif not image_path.exists():
-            png_path = Path(f"{image_path}.png")
-            if png_path.exists():
-                image_path = png_path
-        transform_matrix = np.asarray(frame["transform_matrix"], dtype=np.float32).copy()
-        transform_matrix[:3, 3] *= np.float32(scene_scale)
-        frames.append(
-            NerfFrame(
-                image_path=image_path,
-                transform_matrix=transform_matrix,
-            )
-        )
-    return camera_angle_x, frames
-
-
-def camera_rays_from_blender(
-    transform_matrix: np.ndarray,
-    *,
-    width: int,
-    height: int,
-    camera_angle_x: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    c2w = np.asarray(transform_matrix, dtype=np.float32)
-    origin = c2w[:3, 3]
-    forward = -c2w[:3, 2]
-    up = c2w[:3, 1]
-    target = origin + forward
-    focal = 0.5 * float(width) / math.tan(0.5 * float(camera_angle_x))
-    intrinsics = svo.CameraIntrinsics(width, height, focal, focal, 0.5 * width, 0.5 * height)
-    camera = svo.Camera.from_intrinsics(
-        origin=origin,
-        target=target,
-        up=up,
-        intrinsics=intrinsics,
-        convention=svo.CameraConvention.OpenGL,
-    )
-    return camera.generate_rays()
-
 
 
 def load_frame(frame: NerfFrame, camera_angle_x: float, foreground_alpha_threshold: float) -> LoadedFrame:
