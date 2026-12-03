@@ -731,6 +731,7 @@ def test_bounded_intervals_capacity(branching, capacity, used_bounded):
     assert scratch.used_bounded_emitter is used_bounded
     assert scratch.interval_count == 4
     np.testing.assert_array_equal(scratch.counts_cpu(), [2, 2, 0, 0])
+    np.testing.assert_array_equal(scratch.alpha_cpu(), reference[3].alpha_cpu())
     for result, expected in zip(actual[:3], reference[:3]):
         torch.testing.assert_close(result, expected)
     target = torch.full((4, 3), 0.3, device="cuda")
@@ -765,7 +766,8 @@ def test_bounded_intervals_reuses_staging_for_larger_batches():
     tree = svo.Octree.from_voxels(np.array([[0, 0, 0]], dtype=np.int32), max_depth=0).to("cuda")
     origins = torch.tensor([[-1.0, 0.3, 0.3]], device="cuda").repeat(8194, 1)
     origins[8192, 1] = -1.0
-    origins[8193, 0] = 3.0
+    origins[1:8192:2, 0] = 0.25
+    origins[8193, 0] = 0.5
     directions = torch.tensor([[1.0, 0.0, 0.0]], device="cuda").repeat(len(origins), 1)
     directions[8193, 0] = -1.0
     sigma = torch.ones(1, device="cuda")
@@ -775,7 +777,8 @@ def test_bounded_intervals_reuses_staging_for_larger_batches():
     )
     assert workspace.used_bounded_emitter
     np.testing.assert_array_equal(workspace.counts_cpu(), [1] * 8192 + [0, 1])
-    expected = svo.render_volume(tree, origins, directions, sigma, color, render_strategy="intervals")
+    *expected, exact_workspace = tree._render_volume_intervals_torch(origins, directions, sigma, color)
+    np.testing.assert_array_equal(workspace.alpha_cpu(), exact_workspace.alpha_cpu())
     for result, reference in zip(actual, expected):
         torch.testing.assert_close(result, reference)
 

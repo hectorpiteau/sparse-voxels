@@ -2969,12 +2969,22 @@ keep octree topology resident on the GPU.
           [](const svo::RenderIntervalBuffer& buffer) {
             std::vector<float> alpha = buffer.alpha.to_host();
             py::array_t<float> output(static_cast<py::ssize_t>(alpha.size()));
-            if (!alpha.empty()) {
-              std::memcpy(output.mutable_data(), alpha.data(), alpha.size() * sizeof(float));
+            if (alpha.empty()) {
+              return output;
+            }
+            float* destination = output.mutable_data();
+            if (buffer.used_bounded_emitter) {
+              const auto starts = buffer.offsets.to_host();
+              const auto counts = buffer.counts.to_host();
+              for (std::size_t ray = 0; ray < buffer.ray_count; ++ray) {
+                destination = std::copy_n(alpha.data() + starts[ray], counts[ray], destination);
+              }
+            } else {
+              std::memcpy(destination, alpha.data(), alpha.size() * sizeof(float));
             }
             return output;
           },
-          "Return per-interval alpha values from the last interval forward pass for diagnostics.")
+          "Return alpha values from the last interval forward pass in ray and traversal order.")
       .def(
           "_ray_color_consistency_loss_forward_torch",
           [](const svo::RenderIntervalBuffer& buffer,
