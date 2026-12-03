@@ -10,6 +10,8 @@ namespace svo {
 
 enum class SerializedArrayDType : std::uint8_t {
   Float32 = 1,
+  UInt32 = 2,
+  Float16 = 3,
 };
 
 struct SerializedArray {

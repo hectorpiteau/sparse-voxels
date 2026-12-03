@@ -73,6 +73,34 @@ void render_volume_cuda(
     const RenderOptions& options = {},
     CudaStreamHandle stream = nullptr);
 
+struct PackedSHDeviceView {
+  static constexpr std::size_t kBlockRows = 64;
+  static constexpr std::size_t kFields = 12;
+
+  const std::uint32_t* words = nullptr;  // One 5/5/4 + 9x2 record per payload row.
+  const std::uint32_t* affine = nullptr;  // One (FP16 offset, FP16 scale) pair per block and field.
+};
+
+// Octree8 direct inference. Payloads and outputs must remain live on stream.
+void render_volume_packed_sh_cuda(
+    const NodeDescriptor* nodes,
+    std::size_t num_nodes,
+    const std::uint32_t* leaf_payload_indices,
+    std::size_t num_leaves,
+    int max_depth,
+    const RootBounds& root_bounds,
+    const glm::vec3* origins,
+    const glm::vec3* directions,
+    const float* sigma,
+    PackedSHDeviceView appearance,
+    glm::vec3* rgb,
+    float* depth,
+    float* opacity,
+    std::size_t count,
+    std::size_t payload_rows,
+    const RenderOptions& options = {},
+    CudaStreamHandle stream = nullptr);
+
 void render_volume_wide_cuda(
     const WideNodeDescriptor* nodes,
     std::size_t num_nodes,

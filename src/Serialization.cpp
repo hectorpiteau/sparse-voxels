@@ -1,5 +1,6 @@
 #include <svo/Serialization.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstring>
@@ -9,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_set>
 
 #include <svo/Error.hpp>
 
@@ -17,6 +19,7 @@ namespace {
 
 constexpr std::array<char, 8> kMagic{'S', 'V', 'O', 'B', 'I', 'N', '1', '\0'};
 constexpr std::uint32_t kFormatVersion = 1;
+constexpr std::uint32_t kTypedArrayVersion = 2;
 constexpr std::uint32_t kEndianMarker = 0x01020304u;
 constexpr std::uint64_t kMaxArrayNameBytes = 4096u;
 constexpr std::uint64_t kMaxArrayDims = 8u;
@@ -126,6 +129,10 @@ std::uint64_t array_element_size(SerializedArrayDType dtype) {
   switch (dtype) {
     case SerializedArrayDType::Float32:
       return sizeof(float);
+    case SerializedArrayDType::UInt32:
+      return sizeof(std::uint32_t);
+    case SerializedArrayDType::Float16:
+      return sizeof(std::uint16_t);
   }
   throw ValidationError("unsupported serialized array dtype");
 }
@@ -200,13 +207,25 @@ void save_svo(const std::string& path, const SerializedScene& scene) {
     validate_array(array);
   }
 
+  const bool typed = std::any_of(scene.arrays.begin(), scene.arrays.end(), [](const SerializedArray& array) {
+    return array.dtype != SerializedArrayDType::Float32;
+  });
+  if (typed) {
+    std::unordered_set<std::string> names;
+    for (const SerializedArray& array : scene.arrays) {
+      if (!names.insert(array.name).second) {
+        throw ValidationError("SVO file contains duplicate array names");
+      }
+    }
+  }
+
   std::ofstream out(path, std::ios::binary);
   if (!out) {
     throw ValidationError("failed to open SVO file for writing: " + path);
   }
 
   out.write(kMagic.data(), static_cast<std::streamsize>(kMagic.size()));
-  write_value(out, kFormatVersion);
+  write_value(out, typed ? kTypedArrayVersion : kFormatVersion);
   write_value(out, kEndianMarker);
   write_value(out, static_cast<std::uint32_t>(scene.tree.branching()));
   write_value(out, static_cast<std::int32_t>(scene.tree.max_depth()));
@@ -245,6 +264,10 @@ void save_svo(const std::string& path, const SerializedScene& scene) {
     write_value(out, static_cast<std::uint64_t>(array.data.size()));
     write_bytes(out, array.data.data(), array.data.size());
   }
+  out.close();
+  if (!out) {
+    throw ValidationError("failed to finish writing SVO file: " + path);
+  }
 }
 
 SerializedScene load_svo(const std::string& path) {
@@ -261,7 +284,7 @@ SerializedScene load_svo(const std::string& path) {
   }
 
   const std::uint32_t version = read_value<std::uint32_t>(in, "version");
-  if (version != kFormatVersion) {
+  if (version != kFormatVersion && version != kTypedArrayVersion) {
     throw ValidationError("unsupported SVO file version");
   }
   const std::uint32_t endian = read_value<std::uint32_t>(in, "endian marker");
@@ -314,7 +337,9 @@ SerializedScene load_svo(const std::string& path) {
       required_topology_bytes,
       checked_bytes(leaf_spec_count, 5u * sizeof(std::uint32_t), "leaf specs"),
       "topology sections");
-  required_topology_bytes = checked_add(required_topology_bytes, array_count * sizeof(std::uint64_t), "array headers");
+  constexpr std::uint64_t kMinArrayHeaderBytes = 3u * sizeof(std::uint64_t) + sizeof(std::uint32_t) + 1u;
+  required_topology_bytes = checked_add(
+      required_topology_bytes, checked_bytes(array_count, kMinArrayHeaderBytes, "array headers"), "array headers");
   require_remaining_bytes(in, file_size, required_topology_bytes, "topology and array headers");
 
   std::vector<NodeDescriptor> nodes;
@@ -343,6 +368,7 @@ SerializedScene load_svo(const std::string& path) {
 
   std::vector<SerializedArray> arrays;
   arrays.reserve(static_cast<std::size_t>(array_count));
+  std::unordered_set<std::string> typed_array_names;
   for (std::uint64_t array_index = 0; array_index < array_count; ++array_index) {
     const std::uint64_t name_size = read_value<std::uint64_t>(in, "array name size");
     if (name_size == 0 || name_size > kMaxArrayNameBytes) {
@@ -356,11 +382,17 @@ SerializedScene load_svo(const std::string& path) {
     SerializedArray array;
     array.name.resize(static_cast<std::size_t>(name_size));
     read_bytes(in, array.name.data(), name_size, "array name");
+    if (version == kTypedArrayVersion && !typed_array_names.insert(array.name).second) {
+      throw ValidationError("SVO file contains duplicate array names");
+    }
     const auto dtype_value = read_value<std::uint32_t>(in, "array dtype");
-    if (dtype_value != static_cast<std::uint32_t>(SerializedArrayDType::Float32)) {
+    if (dtype_value != static_cast<std::uint32_t>(SerializedArrayDType::Float32) &&
+        (version != kTypedArrayVersion ||
+         (dtype_value != static_cast<std::uint32_t>(SerializedArrayDType::UInt32) &&
+          dtype_value != static_cast<std::uint32_t>(SerializedArrayDType::Float16)))) {
       throw ValidationError("SVO file contains unsupported array dtype");
     }
-    array.dtype = SerializedArrayDType::Float32;
+    array.dtype = static_cast<SerializedArrayDType>(dtype_value);
     const std::uint64_t dim_count = read_value<std::uint64_t>(in, "array dimension count");
     if (dim_count > kMaxArrayDims) {
       throw ValidationError("SVO file contains too many array dimensions");

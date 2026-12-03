@@ -43,6 +43,29 @@ color = loaded.payloads["color"]
 
 CUDA loading requires a CUDA-enabled `svo` build and CUDA-enabled PyTorch.
 
+## Packed SH inference scenes
+
+`svo.PackedSHScene.save` writes SVO version 2. Version 2 uses the same
+topology and array headers as version 1. Its array type IDs include FP32 (1),
+uint32 (2), and IEEE binary16 (3). The packed appearance schema is identified
+by the version in the array names:
+
+| Name | Type and shape | Contents |
+|---|---|---|
+| `sigma` | FP32 `(P,)` | Density in payload order |
+| `packed_sh_l1_v1_words` | uint32 `(P,)` | One appearance word per payload row |
+| `packed_sh_l1_v1_affine` | FP16 `(ceil(P/64), 12, 2)` | Offset and scale for each field in each group of 64 payload rows |
+
+Bits are assigned from least to most significant. The base RGB logits use
+5, 5 and 4 bits. The nine SH coefficients then use two bits each, ordered
+by world axis XYZ and then color RGB. The affine table uses the same field
+order. A decoded value is `offset + scale * code`.
+
+Open these files with `svo.PackedSHScene.load`. Ordinary `svo.save`
+continues to produce version 1 files for FP32 payloads. See the
+[packed SH Python API](python-api.md#packed-sh-inference) for preparation
+and rendering.
+
 ## Examples And Benchmarks
 
 The reconstruction example can save the final optimized scene:
@@ -74,7 +97,7 @@ Render benchmarks require `sigma` with shape `(P,)` and `color` with shape
 ## Current Limits
 
 - The format is versioned but not promised stable before `1.0.0`.
-- Compression, memory mapping, checksums, optimizer state, and arbitrary payload
+- General-purpose compression, memory mapping, checksums, optimizer state, and arbitrary payload
   dtypes are deferred.
 - Saving CUDA tensors copies payload data to CPU because file I/O is host-side.
 

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <cstdint>
 #include <limits>
+#include <list>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -467,66 +468,79 @@ py::array_t<float> root_bounds_to_numpy(const svo::RootBounds& bounds) {
   return output;
 }
 
-svo::SerializedArray serialized_array_from_numpy(const std::string& name, py::array array) {
+using svo::SerializedArrayDType;
+
+py::dtype serialized_numpy_dtype(SerializedArrayDType dtype) {
+  switch (dtype) {
+    case SerializedArrayDType::Float32:
+      return py::dtype::of<float>();
+    case SerializedArrayDType::UInt32:
+      return py::dtype::of<std::uint32_t>();
+    case SerializedArrayDType::Float16:
+      return py::dtype("float16");
+  }
+  throw py::value_error("unsupported serialized payload dtype");
+}
+
+svo::SerializedArray serialized_array_from_numpy(const std::string& name, py::array array, bool allow_typed) {
   if (name.empty()) {
     throw py::value_error("payload array names cannot be empty");
-  }
-  if (!py::isinstance<py::array_t<float>>(array)) {
-    throw py::type_error("serialized payload arrays must have dtype float32");
   }
   if (!is_c_contiguous(array)) {
     throw py::value_error("serialized payload arrays must be C-contiguous");
   }
   svo::SerializedArray result;
   result.name = name;
-  result.dtype = svo::SerializedArrayDType::Float32;
+  const py::dtype dtype = array.dtype();
+  if (dtype.equal(serialized_numpy_dtype(SerializedArrayDType::Float32))) {
+    result.dtype = SerializedArrayDType::Float32;
+  } else if (allow_typed && dtype.equal(serialized_numpy_dtype(SerializedArrayDType::UInt32))) {
+    result.dtype = SerializedArrayDType::UInt32;
+  } else if (allow_typed && dtype.equal(serialized_numpy_dtype(SerializedArrayDType::Float16))) {
+    result.dtype = SerializedArrayDType::Float16;
+  } else {
+    throw py::type_error("unsupported NumPy dtype for serialized payload");
+  }
   result.shape.reserve(static_cast<std::size_t>(array.ndim()));
-  std::uint64_t element_count = 1;
   for (py::ssize_t axis = 0; axis < array.ndim(); ++axis) {
-    const auto dim = static_cast<std::uint64_t>(array.shape(axis));
-    result.shape.push_back(dim);
-    if (dim == 0) {
-      element_count = 0;
-    } else if (element_count != 0) {
-      if (element_count > std::numeric_limits<std::uint64_t>::max() / dim) {
-        throw py::value_error("serialized payload array shape overflows element count");
-      }
-      element_count *= dim;
-    }
+    result.shape.push_back(static_cast<std::uint64_t>(array.shape(axis)));
   }
-  const std::uint64_t byte_count = element_count * static_cast<std::uint64_t>(sizeof(float));
-  if (byte_count > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
-    throw py::value_error("serialized payload array is too large");
-  }
-  result.data.resize(static_cast<std::size_t>(byte_count));
-  if (byte_count != 0) {
-    std::memcpy(result.data.data(), array.data(), static_cast<std::size_t>(byte_count));
+  result.data.resize(static_cast<std::size_t>(array.nbytes()));
+  if (!result.data.empty()) {
+    std::memcpy(result.data.data(), array.data(), result.data.size());
   }
   return result;
 }
 
 py::array serialized_array_to_numpy(const svo::SerializedArray& array) {
-  if (array.dtype != svo::SerializedArrayDType::Float32) {
-    throw py::value_error("unsupported serialized payload dtype");
-  }
+  const py::dtype dtype = serialized_numpy_dtype(array.dtype);
+  constexpr auto max_size = static_cast<std::uint64_t>(std::numeric_limits<py::ssize_t>::max());
+  auto span = static_cast<std::uint64_t>(dtype.itemsize());
   std::vector<py::ssize_t> shape;
   shape.reserve(array.shape.size());
   for (const std::uint64_t dim : array.shape) {
-    if (dim > static_cast<std::uint64_t>(std::numeric_limits<py::ssize_t>::max())) {
-      throw py::value_error("serialized payload array dimension is too large for Python");
+    // NumPy's dimension and stride arithmetic must fit even for empty arrays.
+    if (dim != 0 && span > max_size / dim) {
+      throw py::value_error("serialized payload array shape is too large for NumPy");
+    }
+    if (dim != 0) {
+      span *= dim;
     }
     shape.push_back(static_cast<py::ssize_t>(dim));
   }
-  py::array_t<float> output(shape);
+  py::array output(dtype, shape);
   if (!array.data.empty()) {
     std::memcpy(output.mutable_data(), array.data.data(), array.data.size());
   }
   return output;
 }
 
-py::dict serialized_arrays_to_python(const std::vector<svo::SerializedArray>& arrays) {
+py::dict serialized_arrays_to_python(const std::vector<svo::SerializedArray>& arrays, bool allow_typed) {
   py::dict output;
   for (const svo::SerializedArray& array : arrays) {
+    if (!allow_typed && array.dtype != SerializedArrayDType::Float32) {
+      throw svo::ValidationError("typed SVO payloads require PackedSHScene.load");
+    }
     output[py::str(array.name)] = serialized_array_to_numpy(array);
   }
   return output;
@@ -1452,6 +1466,34 @@ class CudaVoxelAdjacencyOwner {
   svo::VoxelAdjacencyDeviceView view_;
 };
 
+struct PendingPackedSHRender {
+  PendingPackedSHRender(const py::object& origins, const py::object& directions)
+      : rays(py::make_tuple(origins, directions)) {
+    check_cuda(cudaEventCreateWithFlags(&finished, cudaEventDisableTiming), "cudaEventCreateWithFlags");
+  }
+
+  ~PendingPackedSHRender() { (void)cudaEventDestroy(finished); }
+
+  PendingPackedSHRender(const PendingPackedSHRender&) = delete;
+  PendingPackedSHRender& operator=(const PendingPackedSHRender&) = delete;
+
+  py::tuple rays;
+  cudaEvent_t finished = nullptr;
+};
+
+struct CudaPackedSHPayload {
+  ~CudaPackedSHPayload() {
+    for (const auto& render : pending_renders) {
+      (void)cudaEventSynchronize(render.finished);
+    }
+  }
+
+  svo::DeviceBuffer<float> sigma;
+  svo::DeviceBuffer<std::uint32_t> words;
+  svo::DeviceBuffer<std::uint32_t> affine;
+  std::list<PendingPackedSHRender> pending_renders;
+};
+
 class CudaOctreeOwner {
  public:
   explicit CudaOctreeOwner(const svo::Octree& host_octree)
@@ -1461,7 +1503,12 @@ class CudaOctreeOwner {
         device_wide_nodes_(svo::DeviceBuffer<svo::WideNodeDescriptor>::from_host(host_octree.wide_nodes(), svo::Device::CUDA)),
         device_leaf_payload_indices_(svo::DeviceBuffer<std::uint32_t>::from_host(
             host_octree.leaf_payload_indices(),
-            svo::Device::CUDA)) {}
+            svo::Device::CUDA)) {
+    const auto& indices = host_octree_.leaf_payload_indices();
+    if (!indices.empty()) {
+      required_payload_rows_ = static_cast<std::uint64_t>(*std::max_element(indices.begin(), indices.end())) + 1u;
+    }
+  }
 
   ~CudaOctreeOwner() {
     release();
@@ -1475,10 +1522,12 @@ class CudaOctreeOwner {
   void release() noexcept {
     try {
       CudaDeviceGuard guard(device_index_);
+      packed_sh_.reset();
       device_nodes_.release();
       device_wide_nodes_.release();
       device_leaf_payload_indices_.release();
     } catch (...) {
+      packed_sh_.reset();
       device_nodes_.release();
       device_wide_nodes_.release();
       device_leaf_payload_indices_.release();
@@ -1491,6 +1540,124 @@ class CudaOctreeOwner {
   std::int64_t num_leaves() const noexcept { return host_octree_.num_leaves(); }
   int device_index() const noexcept { return device_index_; }
   const svo::RootBounds& root_bounds() const noexcept { return host_octree_.root_bounds(); }
+
+  void upload_packed_sh(const py::array& sigma, const py::array& words, const py::array& affine) {
+    if (host_octree_.branching() != svo::BranchingMode::Octree8) {
+      throw py::value_error("packed SH requires Octree8");
+    }
+    if (!sigma.dtype().equal(py::dtype::of<float>()) || sigma.ndim() != 1 || !is_c_contiguous(sigma) ||
+        !words.dtype().equal(py::dtype::of<std::uint32_t>()) || words.ndim() != 1 || !is_c_contiguous(words) ||
+        !affine.dtype().equal(py::dtype("float16")) || affine.ndim() != 3 || !is_c_contiguous(affine)) {
+      throw py::value_error("invalid packed SH array layout");
+    }
+    constexpr auto kBlockRows = svo::PackedSHDeviceView::kBlockRows;
+    constexpr auto kFields = svo::PackedSHDeviceView::kFields;
+    const auto rows = static_cast<std::size_t>(sigma.shape(0));
+    const auto groups = rows / kBlockRows + (rows % kBlockRows != 0);
+    if (rows != required_payload_rows_ || words.shape(0) != sigma.shape(0) ||
+        static_cast<std::size_t>(affine.shape(0)) != groups || affine.shape(1) != kFields || affine.shape(2) != 2) {
+      throw py::value_error("packed SH array shapes do not match topology");
+    }
+    auto storage = std::make_unique<CudaPackedSHPayload>();
+    CudaDeviceGuard guard(device_index_);
+    storage->sigma.allocate(rows, svo::Device::CUDA);
+    storage->words.allocate(rows, svo::Device::CUDA);
+    storage->affine.allocate(groups * kFields, svo::Device::CUDA);
+    storage->sigma.copy_from_host(static_cast<const float*>(sigma.data()), rows);
+    storage->words.copy_from_host(static_cast<const std::uint32_t*>(words.data()), rows);
+    storage->affine.copy_from_host(static_cast<const std::uint32_t*>(affine.data()), groups * kFields);
+    packed_sh_ = std::move(storage);
+  }
+
+  std::size_t packed_sh_device_bytes() const {
+    if (!packed_sh_) {
+      throw py::value_error("this CUDA octree has no packed SH payload");
+    }
+    return device_nodes_.size_bytes() + device_leaf_payload_indices_.size_bytes() +
+        packed_sh_->sigma.size_bytes() + packed_sh_->words.size_bytes() + packed_sh_->affine.size_bytes();
+  }
+
+  py::object render_packed_sh_torch(
+      py::object origins,
+      py::object directions,
+      double near_plane,
+      double far_plane,
+      py::object background_color,
+      double early_stop_transmittance) const {
+    if (!packed_sh_) {
+      throw py::value_error("this CUDA octree has no packed SH payload");
+    }
+    py::object torch = import_torch();
+    check_torch_float32_tensor(torch, origins, "origins", device_index_);
+    check_torch_float32_tensor(torch, directions, "directions", device_index_);
+    const py::object unpack_dual = torch.attr("autograd").attr("forward_ad").attr("unpack_dual");
+    if (py::cast<bool>(origins.attr("requires_grad")) || py::cast<bool>(directions.attr("requires_grad")) ||
+        !unpack_dual(origins).attr("tangent").is_none() || !unpack_dual(directions).attr("tangent").is_none()) {
+      throw py::value_error("packed SH inference requires rays without gradients");
+    }
+    if (py::cast<bool>(origins.attr("is_neg")()) || py::cast<bool>(directions.attr("is_neg")())) {
+      throw py::value_error("packed SH requires rays with resolved negative views");
+    }
+    const auto ray_shape = torch_shape(origins);
+    if (ray_shape != torch_shape(directions)) {
+      throw py::value_error("origins and directions must have the same shape");
+    }
+    const bool single_ray = ray_shape.size() == 1 && ray_shape.front() == 3;
+    const std::size_t count = single_ray ? 1u : checked_torch_point_count(ray_shape, "origins");
+    const auto depth_shape = tuple_from_shape(torch_point_leading_shape(ray_shape));
+    const auto options = render_options_from_python(
+        near_plane, far_plane, background_color, early_stop_transmittance, false, true);
+
+    py::object device = origins.attr("device");
+    py::object current_stream = torch.attr("cuda").attr("current_stream")(device);
+    const auto stream = reinterpret_cast<cudaStream_t>(
+        py::cast<std::uintptr_t>(current_stream.attr("cuda_stream")));
+    CudaDeviceGuard guard(device_index_);
+    cudaStreamCaptureStatus capture_status;
+    check_cuda(cudaStreamIsCapturing(stream, &capture_status), "cudaStreamIsCapturing");
+    if (capture_status != cudaStreamCaptureStatusNone) {
+      throw py::value_error("packed SH rendering requires a stream outside CUDA graph capture");
+    }
+
+    py::object float32 = torch.attr("float32");
+    py::object rgb = torch_empty_like_device(torch, tuple_from_shape(ray_shape), float32, device);
+    py::object depth = torch_empty_like_device(torch, depth_shape, float32, device);
+    py::object opacity = torch_empty_like_device(torch, depth_shape, float32, device);
+    auto& pending = packed_sh_->pending_renders;
+    pending.remove_if([](const PendingPackedSHRender& render) {
+      const auto status = cudaEventQuery(render.finished);
+      if (status == cudaErrorNotReady) {
+        return false;
+      }
+      check_cuda(status, "cudaEventQuery");
+      return true;
+    });
+    if (count == 0) {
+      return py::make_tuple(rgb, depth, opacity);
+    }
+    const auto* origin_data = reinterpret_cast<const glm::vec3*>(torch_data_ptr(origins));
+    const auto* direction_data = reinterpret_cast<const glm::vec3*>(torch_data_ptr(directions));
+    auto* rgb_data = reinterpret_cast<glm::vec3*>(torch_data_ptr(rgb));
+    auto* depth_data = reinterpret_cast<float*>(torch_data_ptr(depth));
+    auto* opacity_data = reinterpret_cast<float*>(torch_data_ptr(opacity));
+
+    // Keep the tensor owners alive through the kernel, including external
+    // CUDA storage that the PyTorch allocator cannot track with record_stream.
+    const auto render = pending.emplace(pending.end(), origins, directions);
+    try {
+      svo::render_volume_packed_sh_cuda(
+          device_nodes_.data(), device_nodes_.size(), device_leaf_payload_indices_.data(),
+          device_leaf_payload_indices_.size(), host_octree_.max_depth(), host_octree_.root_bounds(),
+          origin_data, direction_data, packed_sh_->sigma.data(), {packed_sh_->words.data(), packed_sh_->affine.data()},
+          rgb_data, depth_data, opacity_data, count, packed_sh_->sigma.size(), options, stream);
+      check_cuda(cudaEventRecord(render->finished, stream), "cudaEventRecord");
+    } catch (...) {
+      (void)cudaStreamSynchronize(stream);
+      pending.erase(render);
+      throw;
+    }
+    return py::make_tuple(rgb, depth, opacity);
+  }
 
   CudaCoarseOccupancyOwner coarse_occupancy(int resolution) const {
     return CudaCoarseOccupancyOwner(host_octree_, resolution, device_index_);
@@ -2412,10 +2579,8 @@ class CudaOctreeOwner {
 
  private:
   void validate_payload_rows(std::size_t payload_rows) const {
-    for (std::uint32_t payload_index : host_octree_.leaf_payload_indices()) {
-      if (payload_index >= payload_rows) {
-        throw py::value_error("leaf payload index is outside the payload row range");
-      }
+    if (payload_rows < required_payload_rows_) {
+      throw py::value_error("leaf payload index is outside the payload row range");
     }
   }
 
@@ -2424,6 +2589,8 @@ class CudaOctreeOwner {
   svo::DeviceBuffer<svo::NodeDescriptor> device_nodes_;
   svo::DeviceBuffer<svo::WideNodeDescriptor> device_wide_nodes_;
   svo::DeviceBuffer<std::uint32_t> device_leaf_payload_indices_;
+  std::uint64_t required_payload_rows_ = 0;
+  std::unique_ptr<CudaPackedSHPayload> packed_sh_;
 };
 
 std::string cuda_octree_repr(const CudaOctreeOwner& octree) {
@@ -3096,7 +3263,16 @@ keep octree topology resident on the GPU.
           py::arg("loss_name") = "huber",
           py::arg("huber_delta") = 0.1);
 
+  module.def("_upload_packed_sh", [](const svo::Octree& tree, const py::array& sigma,
+                                    const py::array& words, const py::array& affine) {
+    CudaOctreeOwner owner(tree);
+    owner.upload_packed_sh(sigma, words, affine);
+    return owner;
+  });
+
   py::class_<CudaOctreeOwner>(module, "CudaOctree", "CUDA-owned sparse voxel octree.")
+      .def("_render_packed_sh_torch", &CudaOctreeOwner::render_packed_sh_torch)
+      .def_property_readonly("_packed_sh_device_bytes", &CudaOctreeOwner::packed_sh_device_bytes)
       .def(
           "query",
           &CudaOctreeOwner::query,
@@ -3306,7 +3482,7 @@ Build a CUDA-resident coarse occupancy grid for debug/benchmark rendering.
 
   module.def(
       "_save_svo",
-      [](const std::string& path, const svo::Octree& tree, py::dict payloads) {
+      [](const std::string& path, const svo::Octree& tree, py::dict payloads, bool allow_typed) {
         svo::SerializedScene scene;
         scene.tree = tree;
         scene.arrays.reserve(static_cast<std::size_t>(payloads.size()));
@@ -3316,7 +3492,7 @@ Build a CUDA-resident coarse occupancy grid for debug/benchmark rendering.
           if (!array) {
             throw py::type_error("payload values must be convertible to NumPy arrays");
           }
-          scene.arrays.push_back(serialized_array_from_numpy(name, array));
+          scene.arrays.push_back(serialized_array_from_numpy(name, array, allow_typed));
         }
         py::gil_scoped_release release;
         svo::save_svo(path, scene);
@@ -3324,6 +3500,7 @@ Build a CUDA-resident coarse occupancy grid for debug/benchmark rendering.
       py::arg("path"),
       py::arg("tree"),
       py::arg("payloads") = py::dict(),
+      py::arg("allow_typed") = false,
       R"pbdoc(
 Save a CPU octree and optional float32 payload arrays to a versioned .svo file.
 
@@ -3332,15 +3509,16 @@ This private binding is wrapped by ``svo.save``.
 
   module.def(
       "_load_svo",
-      [](const std::string& path) {
+      [](const std::string& path, bool allow_typed) {
         svo::SerializedScene scene;
         {
           py::gil_scoped_release release;
           scene = svo::load_svo(path);
         }
-        return py::make_tuple(std::move(scene.tree), serialized_arrays_to_python(scene.arrays));
+        return py::make_tuple(std::move(scene.tree), serialized_arrays_to_python(scene.arrays, allow_typed));
       },
       py::arg("path"),
+      py::arg("allow_typed") = false,
       R"pbdoc(
 Load a versioned .svo file as (Octree, payload_dict).
 
