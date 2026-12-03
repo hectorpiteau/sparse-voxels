@@ -83,6 +83,22 @@ def test_archive_rejects_bad_envelope_and_metadata(tmp_path):
             svo.load_rgb24_brick_grid(path)
 
 
+def test_archive_rejects_wrong_color_length_before_reading_arrays(tmp_path, monkeypatch):
+    import svo
+    from svo import brick_serialization
+
+    path = tmp_path / "scene.svbr"
+    svo.save_rgb24_brick_grid(path, svo.RGB24BrickGrid.from_rgb(*scene_data()))
+    path.write_bytes(path.read_bytes()[:-3])
+
+    def unexpected_read(*args):
+        pytest.fail("invalid color length should be rejected before reading large arrays")
+
+    monkeypatch.setattr(brick_serialization, "_read_array", unexpected_read)
+    with pytest.raises(ValueError, match="color"):
+        svo.load_rgb24_brick_grid(path)
+
+
 @pytest.mark.parametrize(
     ("change", "error", "match"),
     [
@@ -228,6 +244,26 @@ def test_cuda_empty_grid_and_validation(torch_cuda):
         model.render(origins, directions.ravel())
     with pytest.raises(ValueError, match="near"):
         model.render(origins, directions, near=-1)
+
+
+@pytest.mark.parametrize("shape", [(1, 3), (1, 1, 3)])
+def test_cuda_render_uses_logical_values_of_negative_ray_views(torch_cuda, shape):
+    import svo
+
+    torch = torch_cuda
+    grid = svo.BrickGrid.from_voxels([[0, 0, 0]], max_depth=0)
+    model = svo.RGB24BrickGrid.from_rgb(grid, np.ones(1, np.float32), np.ones((1, 3), np.float32)).to("cuda")
+    origins = torch.tensor([2., .5, .5], device=model.device).reshape(shape)
+    directions = origins.new_tensor([1., 0., 0.]).reshape(shape)
+    origins = torch._neg_view(-origins)
+    directions = torch._neg_view(directions)
+    assert origins.is_contiguous() and origins.is_neg()
+    assert directions.is_contiguous() and directions.is_neg()
+
+    expected = model.render(origins.resolve_neg(), directions.resolve_neg())
+    assert expected[2].item() > 0
+    for actual, target in zip(model.render(origins, directions), expected, strict=True):
+        torch.testing.assert_close(actual, target, rtol=0, atol=0)
 
 
 def test_cuda_cross_device_transfer(torch_cuda):

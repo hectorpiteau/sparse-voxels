@@ -345,6 +345,8 @@ def _launch(
 
 
 def _rgb24_forward(origins, directions, sigma, color, grid, params):
+    # Triton reads storage directly, so PyTorch's lazy sign must be materialized.
+    origins, directions = origins.resolve_neg(), directions.resolve_neg()
     rgb = torch.empty_like(origins)
     depth = origins.new_empty(origins.shape[0])
     opacity = torch.empty_like(depth)

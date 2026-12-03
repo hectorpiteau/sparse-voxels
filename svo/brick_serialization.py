@@ -225,7 +225,7 @@ def load_brick_grid(path: str | Path, *, device: str = "cpu") -> LoadedBrickGrid
     return LoadedBrickGrid(cuda_grid, cuda_payloads)
 
 
-def _read_brick_grid(stream: BinaryIO, file_end: int, *, sigma_only: bool = False) -> LoadedBrickGrid:
+def _read_brick_grid(stream: BinaryIO, file_end: int, *, expected_sigma_rows: int | None = None) -> LoadedBrickGrid:
     if file_end - stream.tell() < _HEADER.size:
         raise ValueError("Brick grid file is truncated")
     magic, version, depth, brick_bits, tag, reserved, rows, *fields = _HEADER.unpack(
@@ -237,6 +237,8 @@ def _read_brick_grid(stream: BinaryIO, file_end: int, *, sigma_only: bool = Fals
         raise ValueError(f"Brick grid file version {version} is unsupported")
     if reserved or tag >= len(DIRECTORIES) or rows > MAX_PAYLOAD_ROWS:
         raise ValueError("Brick grid file has invalid header metadata")
+    if expected_sigma_rows is not None and rows != expected_sigma_rows:
+        raise ValueError("RGB24 BrickGrid file size does not match its color metadata")
     bounds = np.asarray(fields[:6], dtype=np.float32).reshape(2, 3)
     if not np.isfinite(bounds).all() or not np.all(bounds[0] < bounds[1]):
         raise ValueError("Brick grid file has invalid root bounds")
@@ -245,12 +247,12 @@ def _read_brick_grid(stream: BinaryIO, file_end: int, *, sigma_only: bool = Fals
     topology_size = _topology_size(depth, brick_bits, directory, tuple(counts))
     if payload_count > _MAX_PAYLOADS:
         raise ValueError("Brick grid file has too many payloads")
-    if sigma_only and payload_count != 1:
+    if expected_sigma_rows is not None and payload_count != 1:
         raise ValueError("RGB24 BrickGrid must contain one scalar sigma per payload row")
     if stream.tell() + topology_size + payload_count * (_PAYLOAD_HEADER.size + 1) > file_end:
         raise ValueError("Brick grid file is truncated")
     specs = _read_payload_specs(stream, rows, payload_count, file_end - topology_size)
-    if sigma_only and specs != {"sigma": (rows,)}:
+    if expected_sigma_rows is not None and specs != {"sigma": (rows,)}:
         raise ValueError("RGB24 BrickGrid must contain one scalar sigma per payload row")
     payload_counts = {name: _payload_elements(shape) for name, shape in specs.items()}
     expected_size = stream.tell() + topology_size + _FP32.itemsize * sum(payload_counts.values())

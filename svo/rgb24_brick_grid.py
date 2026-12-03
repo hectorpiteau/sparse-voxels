@@ -175,10 +175,11 @@ def load_rgb24_brick_grid(path: str | Path, *, device: str = "cpu") -> RGB24Bric
         base_end = _HEADER.size + base_bytes
         if base_end > file_size:
             raise ValueError("RGB24 BrickGrid base extends past end of file")
-        base = _read_brick_grid(stream, base_end, sigma_only=True)
-        color_bytes = 3 * base.grid.num_payload_rows
-        if file_size - base_end != color_bytes:
+        color_bytes = file_size - base_end
+        rows, remainder = divmod(color_bytes, 3)
+        if remainder:
             raise ValueError("RGB24 BrickGrid file size does not match its color metadata")
+        base = _read_brick_grid(stream, base_end, expected_sigma_rows=rows)
         rgb24 = np.frombuffer(_read_exact(stream, color_bytes), dtype=np.uint8).reshape(-1, 3)
         if stream.read(1):
             raise ValueError("RGB24 BrickGrid file has unexpected trailing data")
