@@ -33,14 +33,15 @@ def test_default_camera_order():
             benchmark.parse_views(malformed, 200)
 
 
-def test_paired_evaluation_and_report_role_order(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scene_scale", [None, 0.01], ids=["default", "scaled"])
+def test_paired_evaluation_and_report_role_order(tmp_path, monkeypatch, scene_scale):
     pillow = pytest.importorskip("PIL.Image")
     import svo
     from benchmarks.python import lego_matched_evaluation as benchmark
 
     tree = svo.Octree.from_voxels(
         np.array([[0, 0, 0]], dtype=np.int32), max_depth=0,
-        root_bounds=np.array([[-1, -1, -3], [1, 1, -1]], dtype=np.float32),
+        root_bounds=np.array([[0, -1, -3], [2, 1, -1]], dtype=np.float32),
     )
     paths = {}
     for role, rgb in (("tested", (0, 0, 0)), ("baseline", (0.25, 0.5, 1.0))):
@@ -54,7 +55,10 @@ def test_paired_evaluation_and_report_role_order(tmp_path, monkeypatch):
     rgba = np.full((4, 4, 4), [128, 128, 128, 255], dtype=np.uint8)
     rgba[:, 2:] = [255, 0, 0, 0]
     pillow.fromarray(rgba).save(tmp_path / "frame.png")
-    frame = {"file_path": "frame", "transform_matrix": np.eye(4).tolist()}
+    pose = np.eye(4)
+    expected_scale = scene_scale if scene_scale is not None else 1.0
+    pose[0, 3] = 1.0 / expected_scale
+    frame = {"file_path": "frame", "transform_matrix": pose.tolist()}
     (tmp_path / "transforms_test.json").write_text(json.dumps({
         "camera_angle_x": 0.5, "frames": [frame, frame],
     }))
@@ -74,6 +78,7 @@ def test_paired_evaluation_and_report_role_order(tmp_path, monkeypatch):
         "--tested", str(paths["tested"]), "--tested-label", "Experiment",
         "--baseline", str(paths["baseline"]), "--baseline-label", "Control",
         "--output", str(output),
+        *([] if scene_scale is None else ["--scene-scale", str(scene_scale)]),
     ])
 
     assert [call[2] for call in calls] == [0, 0, 0.25, 0.25, 0.25, 0.25, 0, 0]
@@ -81,11 +86,14 @@ def test_paired_evaluation_and_report_role_order(tmp_path, monkeypatch):
         for chunk in (0, 1):
             first, second = calls[step + chunk], calls[step + chunk + 2]
             assert first[0] is second[0] and first[1] is second[1]
+            np.testing.assert_array_equal(first[0], [[1, 0, 0], [1, 0, 0]])
             assert first[3] == second[3] == benchmark.RENDER_SETTINGS
 
     metrics = json.loads((output / "metrics.json").read_text())
     assert metrics["view_ids"] == [1, 0]
     assert metrics["resolution"] == [2, 2]
+    assert metrics["scene_scale"] == expected_scale
+    assert metrics["views"][0]["camera_to_world"][0][3] == 1.0
     assert [metrics["models"][kind]["label"] for kind in ("tested", "baseline")] == ["Experiment", "Control"]
     assert metrics["views"][0]["tested"]["foreground_psnr_db"] == pytest.approx(5.9866, abs=0.001)
     assert metrics["views"][0]["tested"]["silhouette_iou"] == pytest.approx(0.5)

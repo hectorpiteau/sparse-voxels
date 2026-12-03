@@ -111,10 +111,10 @@ def read_reference(path, size):
     return reference[..., :3], reference[..., 3]
 
 
-def prepare_views(data, split, view_ids, size):
+def prepare_views(data, split, view_ids, size, *, scene_scale=1.0):
     from examples.python.nerf_helpers import camera_rays_from_blender, load_transforms
 
-    angle, frames = load_transforms(data, split, transforms_json=None, image_root=None, scene_scale=1.0)
+    angle, frames = load_transforms(data, split, transforms_json=None, image_root=None, scene_scale=scene_scale)
     views = []
     for index in parse_views(view_ids, len(frames)):
         frame = frames[index]
@@ -332,7 +332,7 @@ def summarize(rows):
 def evaluate(args):
     if args.output.exists():
         raise FileExistsError(f"Output directory already exists: {args.output}")
-    angle, views = prepare_views(args.data, args.split, args.views, args.size)
+    angle, views = prepare_views(args.data, args.split, args.views, args.size, scene_scale=args.scene_scale)
     scenes, models = {}, {}
     for role in ROLES:
         scenes[role], models[role] = load_scene(getattr(args, role), args.device)
@@ -348,6 +348,7 @@ def evaluate(args):
         "split": args.split,
         "view_ids": [view.index for view in views],
         "camera_angle_x": angle,
+        "scene_scale": args.scene_scale,
         "transforms_sha256": sha256(args.data / f"transforms_{args.split}.json"),
         "resolution": [args.size, args.size],
         "device": args.device,
@@ -444,6 +445,7 @@ def main(argv=None):
     calculate.add_argument("--split", choices=("val", "test"), default="test")
     calculate.add_argument("--views", default=VIEWS, help="Comma-separated camera indices in report order")
     calculate.add_argument("--size", type=int, default=800, help="Width and height in pixels")
+    calculate.add_argument("--scene-scale", type=float, default=1.0, help="Camera translation scale used during training")
     calculate.add_argument("--render-chunk", type=int, default=16384)
     calculate.add_argument("--max-delta-e", type=float, default=16, help="Fixed display ceiling for all views")
     calculate.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
@@ -458,6 +460,8 @@ def main(argv=None):
         parser.error("--size, --render-chunk and --repeats must be positive, and --warmups must be nonnegative")
     if not math.isfinite(args.max_delta_e) or args.max_delta_e <= 0:
         parser.error("--max-delta-e must be positive and finite")
+    if not math.isfinite(args.scene_scale) or args.scene_scale <= 0:
+        parser.error("--scene-scale must be positive and finite")
     if any(not getattr(args, f"{role}_label").strip() for role in ROLES):
         parser.error("checkpoint labels must be nonempty")
     evaluate(args)

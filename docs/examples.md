@@ -92,9 +92,11 @@ python benchmarks/python/lego_matched_evaluation.py evaluate \
 
 The default is eight Lego test cameras (0, 13, 25, 38, 50, 63, 75, 88) at
 800 × 800. Use `--size 200` for a quicker comparison or `--device cpu` for
-a pair of Octrees. Both models render identical rays in chunks with white
-backgrounds and early stopping disabled. The benchmark warms up both models
-on the first view and alternates their timing order across views and repeats.
+a pair of Octrees. Set `--scene-scale` to the camera translation scale used
+to train both checkpoints. It defaults to 1.0. Both models render identical
+rays in chunks with white backgrounds and early stopping disabled. The
+benchmark warms up both models on the first view and alternates their timing
+order across views and repeats.
 CUDA timings synchronize before and after each frame and include assembling
 its chunks. Camera generation, data transfer to the host, scoring, and image
 writing happen outside the measured interval.
@@ -105,7 +107,7 @@ scale across the views and saturates at 16 by default (`--max-delta-e`).
 Each view directory includes full-size PNGs and an unclipped `delta_e.npy`.
 Use the `report` subcommand with `metrics.json` to regenerate the montage.
 
-The JSON records checkpoint hashes, camera IDs and transforms, render
+The JSON records checkpoint hashes, camera IDs, transforms and scene scale, render
 settings, raw timing samples, and per-view and aggregate metrics. PSNR uses
 the Blender reference composited over white and resampled to the render
 resolution. Opacity error uses the resampled reference alpha. Foreground PSNR
