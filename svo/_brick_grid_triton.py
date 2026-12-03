@@ -160,7 +160,7 @@ def _render_kernel(
     count, near, far, stop, bg_r, bg_g, bg_b,
     LO: tl.constexpr, HI: tl.constexpr, SCALE: tl.constexpr, EXACT: tl.constexpr, RES: tl.constexpr,
     BITS: tl.constexpr, HASH_CAPACITY: tl.constexpr, BACKWARD: tl.constexpr, SAVE_REPLAY: tl.constexpr,
-    BLOCK: tl.constexpr,
+    RGB24: tl.constexpr, BLOCK: tl.constexpr,
 ):
     ray = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = ray < count
@@ -256,6 +256,10 @@ def _render_kernel(
         r = tl.load(Color + 3 * row, visible, 0)
         g = tl.load(Color + 3 * row + 1, visible, 0)
         b = tl.load(Color + 3 * row + 2, visible, 0)
+        if RGB24:
+            r = r.to(tl.float32) * (1.0 / 255.0)
+            g = g.to(tl.float32) * (1.0 / 255.0)
+            b = b.to(tl.float32) * (1.0 / 255.0)
         if BACKWARD:
             # The forward pass saves the prefix just before its last visible
             # interval, which can itself be opaque. Replay from that endpoint
@@ -309,7 +313,7 @@ def _render_kernel(
 
 def _launch(
     grid, origins, directions, sigma, color, params, *,
-    outputs, replay, upstream, gradients, backward, save_replay,
+    outputs, replay, upstream, gradients, backward, save_replay, rgb24=False,
 ):
     count = origins.shape[0]
     if count == 0:
@@ -326,13 +330,32 @@ def _launch(
         stream = torch.cuda.current_stream()
         for buffer in buffers.values():
             buffer.record_stream(stream)
+        if rgb24:
+            # Compact payloads belong to the scene and may outlive this call
+            # only through the allocator's record of work on this stream.
+            for tensor in (sigma, color, origins, directions):
+                tensor.record_stream(stream)
         _render_kernel[(triton.cdiv(count, block),)](
             origins, directions, sigma, color, directory, keys,
             buffers["masks"], buffers["bases"], buffers["runs"],
             *outputs, *replay, *upstream, *gradients, count, *params,
-            *grid._axis_parameters, res, grid.brick_bits, capacity, backward, save_replay, block,
+            *grid._axis_parameters, res, grid.brick_bits, capacity, backward, save_replay, rgb24, block,
             num_warps=1, enable_fp_fusion=False,
         )
+
+
+def _rgb24_forward(origins, directions, sigma, color, grid, params):
+    # Triton reads storage directly, so PyTorch's lazy sign must be materialized.
+    origins, directions = origins.resolve_neg(), directions.resolve_neg()
+    rgb = torch.empty_like(origins)
+    depth = origins.new_empty(origins.shape[0])
+    opacity = torch.empty_like(depth)
+    _launch(
+        grid, origins, directions, sigma, color, params,
+        outputs=(rgb, depth, opacity), replay=(opacity, opacity, opacity),
+        upstream=(rgb, opacity), gradients=(sigma, color), backward=False, save_replay=False, rgb24=True,
+    )
+    return rgb, depth, opacity
 
 
 class _Render(torch.autograd.Function):

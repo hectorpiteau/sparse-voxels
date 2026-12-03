@@ -25,7 +25,7 @@ def _check_wheel_contents(wheel: Path, version: str, *, for_pypi: bool) -> None:
         "svo/__init__.py", "svo/info.py", "svo/rendering.py",
         "svo/brick_grid.py", "svo/brick_serialization.py", "svo/convert_brick_grid.py",
         "svo/_brick_grid_layout.py", "svo/_brick_grid_cuda.py", "svo/_brick_grid_triton.py",
-        "svo/_volume_renderer.py",
+        "svo/_volume_renderer.py", "svo/rgb24_brick_grid.py",
     )
     parser = BytesParser(policy=default)
     with zipfile.ZipFile(wheel) as archive:
@@ -192,6 +192,15 @@ def _check_installed_package(svo, np, cwd: Path) -> None:
         assert loaded.grid.directory == directory
         assert loaded.grid.query(points).tolist() == [0, 1, -1]
         np.testing.assert_array_equal(loaded.payloads["sigma"], payloads["sigma"])
+
+    archive = cwd / "fixture.svbr"
+    rgb24 = svo.RGB24BrickGrid.from_rgb(loaded.grid, loaded.payloads["sigma"], np.zeros((2, 3), np.float32))
+    svo.save_rgb24_brick_grid(archive, rgb24)
+    restored = svo.load_rgb24_brick_grid(archive)
+    assert restored.color_bytes == 6
+    np.testing.assert_array_equal(restored.sigma, payloads["sigma"])
+    np.testing.assert_array_equal(restored.grid.query(points), [0, 1, -1])
+    assert "torch" not in sys.modules and "triton" not in sys.modules
 
     result = subprocess.run(
         [sys.executable, "-I", "-m", "svo.info"], check=True, text=True, capture_output=True, cwd=cwd,

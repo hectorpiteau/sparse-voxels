@@ -16,6 +16,21 @@ if TYPE_CHECKING:
     import torch
 
 
+def _check_ray_shape(origins, directions):
+    if origins.ndim not in (2, 3) or origins.shape[-1] != 3 or origins.shape != directions.shape:
+        raise ValueError("origins and directions must have equal shape (N, 3) or (H, W, 3)")
+
+
+def _check_tensors(inputs, device, names, label):
+    import torch
+
+    if any(not torch.is_tensor(tensor) for tensor in inputs):
+        raise TypeError(f"{names} must be Torch tensors")
+    if any(tensor.device != device or tensor.dtype != torch.float32 or not tensor.is_contiguous()
+           for tensor in inputs):
+        raise ValueError(f"{label} must be contiguous float32 tensors on the grid device")
+
+
 @dataclass(frozen=True, eq=False)
 class CudaBrickGrid:
     """Own one packed BrickGrid directory and its run data on a CUDA device."""
@@ -99,20 +114,29 @@ class CudaBrickGrid:
         along each ray. Misses have infinite depth. Cells are half-open on
         stationary axes, and only sigma and color are differentiable.
         """
-        import torch
-
-        device = self._buffers["directory"].device
-        inputs = (origins, directions, sigma, color)
-        if any(not torch.is_tensor(tensor) for tensor in inputs):
-            raise TypeError("origins, directions, sigma, and color must be Torch tensors")
-        if any(tensor.device != device or tensor.dtype != torch.float32 or not tensor.is_contiguous()
-               for tensor in inputs):
-            raise ValueError("inputs must be contiguous float32 tensors on the grid device")
-        if origins.ndim not in (2, 3) or origins.shape[-1] != 3 or origins.shape != directions.shape:
-            raise ValueError("origins and directions must have equal shape (N, 3) or (H, W, 3)")
+        _check_tensors(
+            (origins, directions, sigma, color), self._buffers["directory"].device,
+            "origins, directions, sigma, and color", "inputs",
+        )
+        _check_ray_shape(origins, directions)
         if sigma.ndim != 1 or color.shape != (sigma.size(0), 3) or sigma.size(0) < self.num_payload_rows:
             raise ValueError("expected sigma (P,) and color (P, 3) covering every payload row")
 
+        return self._render_rays(
+            origins, directions, sigma, color, near, far, background_color, early_stop_transmittance,
+        )
+
+    def _render_rgb24(self, origins, directions, sigma, rgb24, *, near, far, background_color,
+                      early_stop_transmittance):
+        _check_tensors((origins, directions), self._buffers["directory"].device, "origins and directions", "rays")
+        _check_ray_shape(origins, directions)
+        return self._render_rays(
+            origins, directions, sigma, rgb24,
+            near, far, background_color, early_stop_transmittance, rgb24=True,
+        )
+
+    def _render_rays(self, origins, directions, sigma, color, near, far, background_color,
+                     early_stop_transmittance, *, rgb24=False):
         near = float(near)
         far = inf if far is None else float(far)
         stop = float(early_stop_transmittance)
@@ -124,11 +148,16 @@ class CudaBrickGrid:
         if len(background) != 3 or not all(map(isfinite, background)):
             raise ValueError("background_color must contain three finite components")
 
-        from ._brick_grid_triton import _Render
+        from ._brick_grid_triton import _Render, _rgb24_forward
 
+        params = (near, far, stop, *background)
+        if rgb24 and origins.ndim == 2:
+            return _rgb24_forward(origins, directions, sigma, color, self, params)
+        if rgb24:
+            origins, directions = origins.detach(), directions.detach()
         ray_shape = origins.shape[:-1]
-        rgb, depth, opacity = _Render.apply(
-            origins.view(-1, 3), directions.view(-1, 3), sigma, color,
-            self, (near, far, stop, *background),
+        forward = _rgb24_forward if rgb24 else _Render.apply
+        rgb, depth, opacity = forward(
+            origins.view(-1, 3), directions.view(-1, 3), sigma, color, self, params,
         )
         return rgb.view(*ray_shape, 3), depth.view(ray_shape), opacity.view(ray_shape)
