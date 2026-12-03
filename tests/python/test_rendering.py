@@ -831,6 +831,37 @@ def test_bounded_intervals_keeps_overlapping_graphs_on_side_streams():
                 torch.testing.assert_close(result, reference)
 
 
+
+@pytest.mark.parametrize("strategy", ["exact", "bounded", "fallback"])
+def test_interval_alpha_readback_waits_for_side_stream(strategy):
+    torch = _torch_cuda()
+    ray_count = 65_536
+    leaf_count = 256
+    hit_stride = 128
+    coords = np.zeros((leaf_count, 3), dtype=np.int32)
+    coords[:, 0] = np.arange(leaf_count)
+    tree = svo.Octree.from_voxels(coords, max_depth=8).to("cuda")
+    origins = torch.tensor([[-1.0, -0.5, 0.003]], device="cuda").repeat(ray_count, 1)
+    origins[hit_stride - 1::hit_stride, 1] = 0.002
+    directions = torch.tensor([[1.0, 0.0, 0.0]], device="cuda").repeat(ray_count, 1)
+    densities = np.linspace(0.1, 2.0, leaf_count, dtype=np.float32)
+    sigma = torch.tensor(densities, device="cuda")
+    color = torch.ones((leaf_count, 3), device="cuda")
+    hit_count = ray_count // hit_stride
+    capacity = {"exact": None, "bounded": hit_count * leaf_count, "fallback": 1}[strategy]
+
+    producer = torch.cuda.Stream()
+    producer.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(producer):
+        *_, workspace = tree._render_volume_intervals_torch(
+            origins, directions, sigma, color, bounded_interval_capacity=capacity,
+        )
+    assert workspace.used_bounded_emitter is (strategy == "bounded")
+    actual = workspace.alpha_cpu().reshape(hit_count, leaf_count)
+    expected = np.broadcast_to(1.0 - np.exp(-densities / leaf_count), actual.shape)
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=2e-7)
+
+
 def test_bounded_interval_capacity_validates_strategy_and_range():
     with pytest.raises(ValueError, match="requires render_strategy"):
         svo.render_volume(None, None, None, None, None, bounded_interval_capacity=0)
