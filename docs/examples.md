@@ -133,3 +133,40 @@ uv sync --extra bricks
 Fits density and RGB to synthetic ray observations using CUDA Torch. The script
 prints the loss before and after optimization and saves the fitted payloads to
 an optional standalone scene for the viewer.
+
+## Experimental Sparse Surface Export
+
+Build the opt-in C++ example and use it to write an indexed triangle OBJ.
+The exporter runs on the CPU.
+
+```bash
+cmake -S . -B build-sparse-surface -DCMAKE_BUILD_TYPE=Release \
+  -DSVO_BUILD_SPARSE_SURFACE=ON -DSVO_ENABLE_CUDA=OFF
+cmake --build build-sparse-surface --target svo_sparse_surface -j 2
+./build-sparse-surface/svo_sparse_surface sphere 64 0.017 sparse sphere.obj
+./build-sparse-surface/svo_sparse_surface density outputs/nerf_octree/model.svo sigma 12 0 sparse model.obj
+```
+
+For the analytic `sphere` and `shell` modes, specify a power-of-two grid
+resolution and an isovalue. For `density`, specify a V1 `.svo` scene, a named
+float32 payload of shape `(N,)` or `(N, 1)`, an isovalue, and a background.
+Stored values strictly above the isovalue count as inside. The background must
+be below the isovalue. Choose the threshold for the specific scene and payload.
+
+Use `--help` for the argument order and `-` as the output for JSON metrics
+without writing an OBJ. A completed OBJ replaces the destination after the write
+succeeds. Use `sparse` to skip uniform regions or `dense` to scan
+the full lattice with the same contourer. The dense reference is limited to a
+resolution of 256 per axis, corresponding to a maximum octree depth of 8 for
+density scenes.
+
+Density extraction samples at finest-voxel centers in world coordinates. Each
+adaptive leaf contributes its stored value throughout its extent, and empty
+space and a one-sample exterior halo use the background. The halo can put
+crossings up to half a finest voxel beyond the scene bounds. The interpolated
+level set represents a chosen density threshold, with topology sensitive to the
+threshold and grid spacing. Thin features can be missed, and exact threshold
+ties can produce nonmanifold contacts. Sparse search still emits finest-grid
+triangles, so large above-threshold leaves or high triangle counts can be
+expensive. Extraction reports an error if the grid samples or surface crossings
+are too close to form distinct coordinates in double precision.
