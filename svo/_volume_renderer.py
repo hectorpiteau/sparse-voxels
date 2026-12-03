@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .rendering import _normalize_render_strategy, render_volume
+from .rendering import _normalize_bounded_interval_capacity, _normalize_render_strategy, render_volume
 
 try:
     import torch as _torch
@@ -29,6 +29,7 @@ class VolumeRenderer(_TorchModuleBase):
         enable_empty_space_skipping: bool = True,
         render_strategy: str = "direct",
         coarse_occupancy: Any | None = None,
+        bounded_interval_capacity: int | None = None,
     ) -> None:
         if _torch is None:
             raise ModuleNotFoundError("VolumeRenderer requires PyTorch; install torch to use the renderer module")
@@ -43,6 +44,9 @@ class VolumeRenderer(_TorchModuleBase):
         self.enable_empty_space_skipping = bool(enable_empty_space_skipping)
         self.render_strategy = _normalize_render_strategy(render_strategy)
         self.coarse_occupancy = coarse_occupancy
+        self.bounded_interval_capacity = _normalize_bounded_interval_capacity(
+            bounded_interval_capacity, self.render_strategy,
+        )
 
     def forward(self, origins: Any, directions: Any, sigma: Any, color: Any) -> tuple[Any, Any, Any]:
         return render_volume(
@@ -58,6 +62,7 @@ class VolumeRenderer(_TorchModuleBase):
             enable_empty_space_skipping=self.enable_empty_space_skipping,
             render_strategy=self.render_strategy,
             coarse_occupancy=self.coarse_occupancy,
+            bounded_interval_capacity=getattr(self, "bounded_interval_capacity", None),
         )
 
     def extra_repr(self) -> str:

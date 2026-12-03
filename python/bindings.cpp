@@ -10,6 +10,7 @@
 #include <limits>
 #include <list>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -988,6 +989,45 @@ class CudaDeviceGuard {
  private:
   int previous_device_ = 0;
   bool changed_ = false;
+};
+
+class TorchRenderIntervalBuffer : public svo::RenderIntervalBuffer {
+ public:
+  explicit TorchRenderIntervalBuffer(int device_index) : device_index_(device_index) {}
+
+  ~TorchRenderIntervalBuffer() {
+    if (alpha_ready_ != nullptr) {
+      try {
+        CudaDeviceGuard guard(device_index_);
+        (void)cudaEventDestroy(alpha_ready_);
+      } catch (...) {
+        // CUDA may already be shutting down.
+      }
+    }
+  }
+
+  int device_index() const noexcept { return device_index_; }
+
+  void record_alpha_ready(svo::CudaStreamHandle stream) {
+    // Default-stream forwards already precede the default-stream readback.
+    if (stream == nullptr || alpha.empty()) {
+      return;
+    }
+    check_cuda(
+        cudaEventCreateWithFlags(&alpha_ready_, cudaEventDisableTiming | cudaEventBlockingSync),
+        "cudaEventCreateWithFlags interval alpha");
+    check_cuda(cudaEventRecord(alpha_ready_, reinterpret_cast<cudaStream_t>(stream)), "cudaEventRecord interval alpha");
+  }
+
+  void wait_for_alpha() const {
+    if (alpha_ready_ != nullptr) {
+      check_cuda(cudaEventSynchronize(alpha_ready_), "cudaEventSynchronize interval alpha");
+    }
+  }
+
+ private:
+  int device_index_;
+  cudaEvent_t alpha_ready_ = nullptr;
 };
 
 bool object_type_is_from_torch(py::handle value) {
@@ -2373,7 +2413,8 @@ class CudaOctreeOwner {
       py::object background_color,
       double early_stop_transmittance,
       bool store_aux,
-      bool enable_empty_space_skipping) const {
+      bool enable_empty_space_skipping,
+      std::optional<std::uint32_t> bounded_interval_capacity) const {
     py::object torch = import_torch();
     check_torch_float32_tensor(torch, origins, "origins", device_index_);
     check_torch_float32_tensor(torch, directions, "directions", device_index_);
@@ -2411,7 +2452,7 @@ class CudaOctreeOwner {
     py::object rgb = torch_empty_like_device(torch, tuple_from_shape(rgb_shape), torch.attr("float32"), device);
     py::object depth = torch_empty_like_device(torch, tuple_from_shape(depth_shape), torch.attr("float32"), device);
     py::object opacity = torch_empty_like_device(torch, tuple_from_shape(depth_shape), torch.attr("float32"), device);
-    auto intervals = std::make_shared<svo::RenderIntervalBuffer>();
+    auto intervals = std::make_shared<TorchRenderIntervalBuffer>(device_index_);
     if (count == 0) {
       return py::make_tuple(rgb, depth, opacity, intervals);
     }
@@ -2434,34 +2475,23 @@ class CudaOctreeOwner {
     CudaDeviceGuard guard(device_index_);
     {
       py::gil_scoped_release release;
+      const auto build = [&](const auto& nodes, auto build_exact) {
+        if (bounded_interval_capacity.has_value()) {
+          svo::experimental::build_render_intervals_bounded_cuda(
+              nodes.data(), nodes.size(), device_leaf_payload_indices_.data(), device_leaf_payload_indices_.size(),
+              host_octree_.max_depth(), host_octree_.root_bounds(), origin_data, direction_data, count, options,
+              *bounded_interval_capacity, *intervals, stream);
+        } else {
+          build_exact(
+              nodes.data(), nodes.size(), device_leaf_payload_indices_.data(), device_leaf_payload_indices_.size(),
+              host_octree_.max_depth(), host_octree_.root_bounds(), origin_data, direction_data, count, options,
+              *intervals, stream);
+        }
+      };
       if (host_octree_.branching() == svo::BranchingMode::Wide4) {
-        svo::build_render_intervals_wide_cuda(
-            device_wide_nodes_.data(),
-            device_wide_nodes_.size(),
-            device_leaf_payload_indices_.data(),
-            device_leaf_payload_indices_.size(),
-            host_octree_.max_depth(),
-            host_octree_.root_bounds(),
-            origin_data,
-            direction_data,
-            count,
-            options,
-            *intervals,
-            stream);
+        build(device_wide_nodes_, svo::build_render_intervals_wide_cuda);
       } else {
-        svo::build_render_intervals_cuda(
-            device_nodes_.data(),
-            device_nodes_.size(),
-            device_leaf_payload_indices_.data(),
-            device_leaf_payload_indices_.size(),
-            host_octree_.max_depth(),
-            host_octree_.root_bounds(),
-            origin_data,
-            direction_data,
-            count,
-            options,
-            *intervals,
-            stream);
+        build(device_nodes_, svo::build_render_intervals_cuda);
       }
       svo::render_volume_from_intervals_cuda(
           *intervals,
@@ -2474,6 +2504,7 @@ class CudaOctreeOwner {
           payload_rows,
           options,
           stream);
+      intervals->record_alpha_ready(stream);
     }
 
     return py::make_tuple(rgb, depth, opacity, intervals);
@@ -2531,7 +2562,7 @@ class CudaOctreeOwner {
     check_torch_shape_equals(grad_rgb, rgb_shape, "grad_rgb");
     check_torch_shape_equals(grad_opacity, opacity_shape, "grad_opacity");
 
-    auto intervals = interval_buffer.cast<std::shared_ptr<svo::RenderIntervalBuffer>>();
+    auto intervals = interval_buffer.cast<std::shared_ptr<TorchRenderIntervalBuffer>>();
     if (!intervals) {
       throw py::value_error("interval_buffer must be a renderer interval buffer");
     }
@@ -3108,15 +3139,28 @@ keep octree topology resident on the GPU.
           py::arg("seed"))
       .def("_release", &CudaVoxelAdjacencyOwner::release);
 
-  py::class_<svo::RenderIntervalBuffer, std::shared_ptr<svo::RenderIntervalBuffer>>(
+  py::class_<TorchRenderIntervalBuffer, std::shared_ptr<TorchRenderIntervalBuffer>>(
       module,
       "_RenderIntervalBuffer",
       "Internal CUDA render interval workspace.")
-      .def_property_readonly("ray_count", [](const svo::RenderIntervalBuffer& buffer) { return buffer.ray_count; })
-      .def_property_readonly("interval_count", [](const svo::RenderIntervalBuffer& buffer) { return buffer.interval_count; })
+      .def_property_readonly("ray_count", [](const TorchRenderIntervalBuffer& buffer) { return buffer.ray_count; })
+      .def_property_readonly("interval_count", [](const TorchRenderIntervalBuffer& buffer) { return buffer.interval_count; })
+      .def_property_readonly(
+          "used_bounded_emitter",
+          [](const TorchRenderIntervalBuffer& buffer) { return buffer.used_bounded_emitter; })
+      .def_property_readonly(
+          "allocated_bytes",
+          [](const TorchRenderIntervalBuffer& buffer) {
+            return buffer.counts.capacity_bytes() + buffer.offsets.capacity_bytes() +
+                buffer.ray_indices.capacity_bytes() + buffer.t_start.capacity_bytes() + buffer.t_end.capacity_bytes() +
+                buffer.leaf_ids.capacity_bytes() + buffer.payload_indices.capacity_bytes() +
+                buffer.alpha.capacity_bytes() + buffer.transmittance.capacity_bytes() +
+                buffer.scan_temp_storage.capacity_bytes();
+          })
       .def(
           "counts_cpu",
-          [](const svo::RenderIntervalBuffer& buffer) {
+          [](const TorchRenderIntervalBuffer& buffer) {
+            CudaDeviceGuard guard(buffer.device_index());
             std::vector<std::uint32_t> counts = buffer.counts.to_host();
             if (counts.size() > buffer.ray_count) {
               counts.resize(buffer.ray_count);
@@ -3130,18 +3174,30 @@ keep octree topology resident on the GPU.
           "Return per-ray interval counts as a CPU NumPy array for diagnostics.")
       .def(
           "alpha_cpu",
-          [](const svo::RenderIntervalBuffer& buffer) {
-            std::vector<float> alpha = buffer.alpha.to_host();
+          [](const TorchRenderIntervalBuffer& buffer) {
+            if (buffer.alpha.empty()) {
+              return py::array_t<float>(0);
+            }
+            CudaDeviceGuard guard(buffer.device_index());
+            buffer.wait_for_alpha();
+            const auto alpha = buffer.alpha.to_host();
             py::array_t<float> output(static_cast<py::ssize_t>(alpha.size()));
-            if (!alpha.empty()) {
-              std::memcpy(output.mutable_data(), alpha.data(), alpha.size() * sizeof(float));
+            float* destination = output.mutable_data();
+            if (buffer.used_bounded_emitter) {
+              const auto starts = buffer.offsets.to_host();
+              const auto counts = buffer.counts.to_host();
+              for (std::size_t ray = 0; ray < buffer.ray_count; ++ray) {
+                destination = std::copy_n(alpha.data() + starts[ray], counts[ray], destination);
+              }
+            } else {
+              std::memcpy(destination, alpha.data(), alpha.size() * sizeof(float));
             }
             return output;
           },
-          "Return per-interval alpha values from the last interval forward pass for diagnostics.")
+          "Return alpha values from the last interval forward pass in ray and traversal order.")
       .def(
           "_ray_color_consistency_loss_forward_torch",
-          [](const svo::RenderIntervalBuffer& buffer,
+          [](const TorchRenderIntervalBuffer& buffer,
              py::object color,
              py::object target_rgb,
              const std::string& loss_name,
@@ -3198,7 +3254,7 @@ keep octree topology resident on the GPU.
           py::arg("huber_delta") = 0.1)
       .def(
           "_ray_color_consistency_loss_backward_torch",
-          [](const svo::RenderIntervalBuffer& buffer,
+          [](const TorchRenderIntervalBuffer& buffer,
              py::object color,
              py::object target_rgb,
              py::object grad_loss,
@@ -3363,7 +3419,8 @@ Returns:
           py::arg("background_color") = py::make_tuple(0.0, 0.0, 0.0),
           py::arg("early_stop_transmittance") = 1.0e-4,
           py::arg("store_aux") = false,
-          py::arg("enable_empty_space_skipping") = true)
+          py::arg("enable_empty_space_skipping") = true,
+          py::arg("bounded_interval_capacity") = py::none())
       .def(
           "_render_volume_backward_intervals_torch",
           &CudaOctreeOwner::render_volume_backward_intervals_torch,

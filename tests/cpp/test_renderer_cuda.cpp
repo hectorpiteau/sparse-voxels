@@ -1178,9 +1178,51 @@ void test_wide_cuda_backward_single_leaf_matches_analytic_gradient() {
   require_close(actual_color[2], alpha, 2.0e-5f, "wide backward color b gradient");
 }
 
+void test_bounded_interval_workspace_can_rebuild() {
+  svo::BuildOptions build_options;
+  build_options.max_depth = 1;
+  const auto tree = svo::Octree::from_voxels_cpu({{0, 0, 0}, {1, 0, 0}}, build_options);
+  const auto nodes = svo::DeviceBuffer<svo::NodeDescriptor>::from_host(tree.nodes(), svo::Device::CUDA);
+  const auto payloads =
+      svo::DeviceBuffer<std::uint32_t>::from_host(tree.leaf_payload_indices(), svo::Device::CUDA);
+  const auto origins = svo::DeviceBuffer<glm::vec3>::from_host({{-1.0f, 0.3f, 0.4f}}, svo::Device::CUDA);
+  const auto directions = svo::DeviceBuffer<glm::vec3>::from_host({{1.0f, 0.0f, 0.0f}}, svo::Device::CUDA);
+  svo::RenderIntervalBuffer workspace;
+  svo::RenderOptions options;
+  const auto build_bounded = [&](std::uint32_t capacity) {
+    svo::experimental::build_render_intervals_bounded_cuda(
+        nodes.data(), nodes.size(), payloads.data(), payloads.size(), tree.max_depth(), tree.root_bounds(),
+        origins.data(), directions.data(), origins.size(), options, capacity, workspace);
+  };
+
+  build_bounded(2u);
+  require(workspace.used_bounded_emitter && workspace.interval_count == 2, "exact-fit bounded build");
+  require(workspace.offsets.size() == 1, "bounded build stores one start per ray");
+  workspace.forward_aux_valid = true;
+  build_bounded(1u);
+  require(!workspace.used_bounded_emitter && workspace.interval_count == 2, "pool overflow rebuilds exact intervals");
+  require(workspace.offsets.to_host() == std::vector<std::uint32_t>{0, 2}, "fallback restores exact offsets");
+  require(!workspace.forward_aux_valid, "fallback invalidates saved forward state");
+
+  build_bounded(2u);
+  auto stats = svo::DeviceBuffer<svo::TraversalStats>::from_host({{}}, svo::Device::CUDA);
+  options.stats = stats.data();
+  build_bounded(2u);
+  require(!workspace.used_bounded_emitter && workspace.interval_count == 2, "stats request selects exact builder");
+  const auto fallback_segments = stats.to_host().front().leaf_segments;
+  const svo::TraversalStats empty_stats{};
+  stats.copy_from_host(&empty_stats, 1);
+  svo::build_render_intervals_cuda(
+      nodes.data(), nodes.size(), payloads.data(), payloads.size(), tree.max_depth(), tree.root_bounds(),
+      origins.data(), directions.data(), origins.size(), options, workspace);
+  require(fallback_segments > 0 && fallback_segments == stats.to_host().front().leaf_segments,
+      "fallback preserves exact traversal stats");
+}
+
 }  // namespace
 
 int main() {
+  test_bounded_interval_workspace_can_rebuild();
   test_layout_and_strategy_parity_for_oblique_rays();
   test_layout_and_strategy_parity_through_voxel_corner();
   test_layout_and_strategy_parity_near_child_plane();

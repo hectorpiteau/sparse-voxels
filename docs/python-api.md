@@ -129,8 +129,11 @@ rgb, depth, opacity = svo.render_volume(
 CPU rendering uses NumPy. CUDA autograd rendering uses Torch CUDA tensors with a
 CUDA-owned tree. `render_strategy="intervals"` is an experimental CUDA Torch
 path that saves compact interval buffers for backward reuse; CPU interval
-rendering is not implemented. `render_strategy="auto"` currently maps to
-`"direct"`.
+rendering is not implemented. Supply `bounded_interval_capacity` with that
+strategy to try bounded emission with exact fallback on overflow. The option is
+also available on `VolumeRenderer`. `render_strategy="auto"` currently maps to
+`"direct"`. See [PyTorch rendering](pytorch-rendering.md#render-strategies) for
+capacity sizing and memory costs.
 
 ## Packed SH inference
 

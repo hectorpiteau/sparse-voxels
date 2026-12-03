@@ -1,5 +1,6 @@
 #include <svo/Renderer.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -27,6 +28,9 @@ constexpr int kMaxDepth = 30;
 constexpr int kMaxStackEntries = 8 * (kMaxDepth + 1);
 constexpr int kMaxWideStackEntries = 64 * ((kMaxDepth / 2) + 1);
 constexpr int kMaxRenderSegments = 512;
+constexpr std::uint32_t kBoundedIntervalsPerRay = 256u;
+constexpr int kBoundedBlockSize = 128;
+constexpr int kBoundedMaxBlocks = 64;
 
 struct StackEntryDevice {
   bool leaf = false;
@@ -597,12 +601,19 @@ struct RenderSegmentDevice {
 
 struct CountIntervalSinkDevice {
   std::uint32_t count = 0u;
-  std::uint32_t ray_index = 0u;
-  std::uint32_t* ray_indices = nullptr;
-  float* t_start = nullptr;
-  float* t_end = nullptr;
-  std::int32_t* leaf_ids = nullptr;
-  std::uint32_t* payload_indices = nullptr;
+};
+
+struct alignas(16) IntervalRecordDevice {
+  float t_start;
+  float t_end;
+  std::int32_t leaf_id;
+  std::uint32_t payload_index;
+};
+
+struct BoundedIntervalSinkDevice {
+  IntervalRecordDevice* records;
+  std::uint32_t stride;
+  std::uint32_t count = 0u;
 };
 
 struct EmitIntervalSinkDevice {
@@ -649,6 +660,11 @@ __device__ bool append_interval_device(
   const std::uint32_t payload_index = leaf_payload_indices[static_cast<std::size_t>(segment.leaf_id)];
   if constexpr (std::is_same_v<Sink, CountIntervalSinkDevice>) {
     ++sink.count;
+  } else if constexpr (std::is_same_v<Sink, BoundedIntervalSinkDevice>) {
+    if (sink.count == kBoundedIntervalsPerRay) {
+      return false;
+    }
+    sink.records[sink.count++ * sink.stride] = {t0, t1, segment.leaf_id, payload_index};
   } else if constexpr (std::is_same_v<Sink, CompositeIntervalSinkDevice>) {
     if (sink.accum == nullptr || static_cast<std::size_t>(payload_index) >= sink.payload_rows) {
       return true;
@@ -1920,6 +1936,78 @@ __global__ void emit_render_intervals_wide_kernel(
   }
 }
 
+struct BoundedIntervalStateDevice {
+  unsigned long long reserved;
+  unsigned int overflow;
+};
+
+template <typename Node>
+__global__ void emit_bounded_render_intervals_kernel(
+    const Node* nodes,
+    std::size_t num_nodes,
+    const std::uint32_t* leaf_payload_indices,
+    std::size_t num_leaves,
+    int max_depth,
+    glm::vec3 min_bound,
+    glm::vec3 max_bound,
+    const glm::vec3* origins,
+    const glm::vec3* directions,
+    std::uint32_t* starts,
+    std::uint32_t* counts,
+    EmitIntervalSinkDevice pool,
+    std::size_t count,
+    float near_plane,
+    float far_plane,
+    std::uint32_t capacity,
+    std::uint32_t workers,
+    IntervalRecordDevice* staging,
+    BoundedIntervalStateDevice* state) {
+  const std::uint32_t worker = blockIdx.x * blockDim.x + threadIdx.x;
+  const AabbDevice bounds{min_bound, max_bound};
+  // Workers own disjoint columns of staging and reuse them across rays.
+  // Adjacent threads write adjacent records for the same interval ordinal.
+  for (std::size_t ray = worker; ray < count; ray += workers) {
+    BoundedIntervalSinkDevice sink{staging + worker, workers};
+    bool collected;
+    if constexpr (std::is_same_v<Node, WideNodeDescriptor>) {
+      collected = collect_render_intervals_wide_device(
+          nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, bounds,
+          origins[ray], directions[ray], near_plane, far_plane, sink, nullptr);
+    } else {
+      collected = collect_render_intervals_device(
+          nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, bounds,
+          origins[ray], directions[ray], near_plane, far_plane, sink, nullptr);
+    }
+    if (!collected) {
+      atomicExch(&state->overflow, 1u);
+      return;
+    }
+
+    counts[ray] = sink.count;
+    if (sink.count == 0u) {
+      starts[ray] = 0u;
+      continue;
+    }
+
+    // Use a wider counter so failed reservations cannot wrap back into the pool.
+    const auto begin = atomicAdd(&state->reserved, static_cast<unsigned long long>(sink.count));
+    if (begin + sink.count > capacity) {
+      atomicExch(&state->overflow, 1u);
+      return;
+    }
+    starts[ray] = static_cast<std::uint32_t>(begin);
+    for (std::uint32_t index = 0; index < sink.count; ++index) {
+      const auto interval = static_cast<std::uint32_t>(begin) + index;
+      const IntervalRecordDevice record = sink.records[index * workers];
+      pool.ray_indices[interval] = static_cast<std::uint32_t>(ray);
+      pool.t_start[interval] = record.t_start;
+      pool.t_end[interval] = record.t_end;
+      pool.leaf_ids[interval] = record.leaf_id;
+      pool.payload_indices[interval] = record.payload_index;
+    }
+  }
+}
+
 __global__ void check_interval_offsets_kernel(const std::uint32_t* offsets, std::size_t count, int* overflow_count) {
   const std::size_t index = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (index >= count) {
@@ -1932,6 +2020,7 @@ __global__ void check_interval_offsets_kernel(const std::uint32_t* offsets, std:
 
 __global__ void render_volume_from_intervals_kernel(
     const std::uint32_t* offsets,
+    const std::uint32_t* bounded_counts,
     const float* t_start,
     const float* t_end,
     const std::uint32_t* payload_indices,
@@ -1954,7 +2043,7 @@ __global__ void render_volume_from_intervals_kernel(
 
   AccumulatorDevice accum;
   const std::uint32_t begin = offsets[ray_index];
-  const std::uint32_t end = offsets[ray_index + 1u];
+  const std::uint32_t end = bounded_counts != nullptr ? begin + bounded_counts[ray_index] : offsets[ray_index + 1u];
   for (std::uint32_t interval = begin; interval < end; ++interval) {
     interval_alpha[interval] = 0.0f;
     if (accum.transmittance <= early_stop_transmittance) {
@@ -1999,6 +2088,7 @@ __global__ void render_volume_from_intervals_kernel(
 
 __global__ void render_volume_backward_from_intervals_kernel(
     const std::uint32_t* offsets,
+    const std::uint32_t* bounded_counts,
     const float* t_start,
     const float* t_end,
     const std::uint32_t* payload_indices,
@@ -2024,7 +2114,7 @@ __global__ void render_volume_backward_from_intervals_kernel(
   glm::vec3 suffix_rgb = background_color;
   float suffix_transmittance = 1.0f;
   const std::uint32_t begin = offsets[ray_index];
-  const std::uint32_t end = offsets[ray_index + 1u];
+  const std::uint32_t end = bounded_counts != nullptr ? begin + bounded_counts[ray_index] : offsets[ray_index + 1u];
 
   for (std::uint32_t reverse = end; reverse > begin; --reverse) {
     const std::uint32_t interval = reverse - 1u;
@@ -2623,6 +2713,9 @@ void build_render_intervals_cuda(
   check_not_null(origins, count, "origins");
   check_not_null(directions, count, "directions");
 
+  if (intervals.used_bounded_emitter) {
+    intervals = {};
+  }
   intervals.ray_count = count;
   intervals.interval_count = 0;
   intervals.forward_aux_valid = false;
@@ -2799,6 +2892,9 @@ void build_render_intervals_wide_cuda(
   check_not_null(origins, count, "origins");
   check_not_null(directions, count, "directions");
 
+  if (intervals.used_bounded_emitter) {
+    intervals = {};
+  }
   intervals.ray_count = count;
   intervals.interval_count = 0;
   intervals.forward_aux_valid = false;
@@ -2950,6 +3046,158 @@ void build_render_intervals_wide_cuda(
   }
 }
 
+namespace {
+
+template <typename Node>
+void build_bounded_intervals(
+    const Node* nodes,
+    std::size_t num_nodes,
+    const std::uint32_t* leaf_payload_indices,
+    std::size_t num_leaves,
+    int max_depth,
+    const RootBounds& root_bounds,
+    const glm::vec3* origins,
+    const glm::vec3* directions,
+    std::size_t count,
+    const RenderOptions& options,
+    std::uint32_t capacity,
+    RenderIntervalBuffer& intervals,
+    CudaStreamHandle stream) {
+  constexpr bool wide = std::is_same_v<Node, WideNodeDescriptor>;
+  const auto build_exact = [&]() {
+    if constexpr (wide) {
+      build_render_intervals_wide_cuda(
+          nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, root_bounds,
+          origins, directions, count, options, intervals, stream);
+    } else {
+      build_render_intervals_cuda(
+          nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, root_bounds,
+          origins, directions, count, options, intervals, stream);
+    }
+  };
+  // Keep existing traversal-stat semantics, including on fallback.
+  if (options.stats != nullptr) {
+    build_exact();
+    return;
+  }
+
+  if (max_depth < 0 || max_depth > kMaxDepth || (wide && (max_depth % 2) != 0)) {
+    throw ValidationError(wide ? "wide4 max_depth must be even and in the range [0, 30]"
+                               : "max_depth must be in the range [0, 30]");
+  }
+  if (count >= static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    throw ValidationError("interval rendering supports fewer than INT_MAX rays per launch");
+  }
+  validate_options(options);
+  check_not_null(nodes, num_nodes, wide ? "wide_nodes" : "nodes");
+  check_not_null(leaf_payload_indices, num_leaves, "leaf_payload_indices");
+  check_not_null(origins, count, "origins");
+  check_not_null(directions, count, "directions");
+
+  intervals = {};
+  RenderIntervalBuffer candidate;
+  candidate.ray_count = count;
+  candidate.used_bounded_emitter = true;
+  if (count == 0) {
+    intervals = std::move(candidate);
+    return;
+  }
+
+  candidate.counts.resize_discard(count, Device::CUDA);
+  candidate.offsets.resize_discard(count, Device::CUDA);
+  candidate.ray_indices.resize_discard(capacity, Device::CUDA);
+  candidate.t_start.resize_discard(capacity, Device::CUDA);
+  candidate.t_end.resize_discard(capacity, Device::CUDA);
+  candidate.leaf_ids.resize_discard(capacity, Device::CUDA);
+  candidate.payload_indices.resize_discard(capacity, Device::CUDA);
+
+  const cudaStream_t cuda_stream = reinterpret_cast<cudaStream_t>(stream);
+  BoundedIntervalStateDevice host_state{};
+  {
+    const int blocks = std::min(
+        static_cast<int>((count + kBoundedBlockSize - 1u) / kBoundedBlockSize), kBoundedMaxBlocks);
+    const auto workers = std::min(static_cast<std::uint32_t>(count),
+        static_cast<std::uint32_t>(blocks * kBoundedBlockSize));
+    DeviceBuffer<IntervalRecordDevice> staging(workers * kBoundedIntervalsPerRay, Device::CUDA);
+    DeviceBuffer<BoundedIntervalStateDevice> state(1, Device::CUDA);
+    check_cuda_launch(
+        cudaMemsetAsync(state.data(), 0, sizeof(host_state), cuda_stream),
+        "cudaMemsetAsync bounded render interval state");
+    EmitIntervalSinkDevice pool{
+        0u, 0u, candidate.ray_indices.data(), candidate.t_start.data(), candidate.t_end.data(),
+        candidate.leaf_ids.data(), candidate.payload_indices.data()};
+    emit_bounded_render_intervals_kernel<<<blocks, kBoundedBlockSize, 0, cuda_stream>>>(
+        nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, root_bounds[0], root_bounds[1],
+        origins, directions, candidate.offsets.data(), candidate.counts.data(), pool, count,
+        options.near_plane, options.far_plane, capacity, workers, staging.data(), state.data());
+    check_cuda_launch(cudaGetLastError(), "emit_bounded_render_intervals_kernel launch");
+    check_cuda_launch(
+        cudaMemcpyAsync(&host_state, state.data(), sizeof(host_state), cudaMemcpyDeviceToHost, cuda_stream),
+        "cudaMemcpyAsync bounded render interval state");
+    check_cuda_launch(cudaStreamSynchronize(cuda_stream), "cudaStreamSynchronize bounded render interval state");
+  }
+
+  if (host_state.overflow != 0u) {
+    candidate = {};
+    build_exact();
+    return;
+  }
+  const std::size_t used = static_cast<std::size_t>(host_state.reserved);
+  candidate.interval_count = used;
+  candidate.ray_indices.resize_discard(used, Device::CUDA);
+  candidate.t_start.resize_discard(used, Device::CUDA);
+  candidate.t_end.resize_discard(used, Device::CUDA);
+  candidate.leaf_ids.resize_discard(used, Device::CUDA);
+  candidate.payload_indices.resize_discard(used, Device::CUDA);
+  candidate.alpha.resize_discard(used, Device::CUDA);
+  candidate.transmittance.resize_discard(used, Device::CUDA);
+  intervals = std::move(candidate);
+}
+
+}  // namespace
+
+namespace experimental {
+
+void build_render_intervals_bounded_cuda(
+    const NodeDescriptor* nodes,
+    std::size_t num_nodes,
+    const std::uint32_t* leaf_payload_indices,
+    std::size_t num_leaves,
+    int max_depth,
+    const RootBounds& root_bounds,
+    const glm::vec3* origins,
+    const glm::vec3* directions,
+    std::size_t count,
+    const RenderOptions& options,
+    std::uint32_t capacity,
+    RenderIntervalBuffer& intervals,
+    CudaStreamHandle stream) {
+  build_bounded_intervals(
+      nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, root_bounds,
+      origins, directions, count, options, capacity, intervals, stream);
+}
+
+void build_render_intervals_bounded_cuda(
+    const WideNodeDescriptor* nodes,
+    std::size_t num_nodes,
+    const std::uint32_t* leaf_payload_indices,
+    std::size_t num_leaves,
+    int max_depth,
+    const RootBounds& root_bounds,
+    const glm::vec3* origins,
+    const glm::vec3* directions,
+    std::size_t count,
+    const RenderOptions& options,
+    std::uint32_t capacity,
+    RenderIntervalBuffer& intervals,
+    CudaStreamHandle stream) {
+  build_bounded_intervals(
+      nodes, num_nodes, leaf_payload_indices, num_leaves, max_depth, root_bounds,
+      origins, directions, count, options, capacity, intervals, stream);
+}
+
+}  // namespace experimental
+
 void render_volume_from_intervals_cuda(
     RenderIntervalBuffer& intervals,
     const float* sigma,
@@ -2976,7 +3224,10 @@ void render_volume_from_intervals_cuda(
     intervals.forward_aux_valid = true;
     return;
   }
-  check_not_null(intervals.offsets.data(), count + 1u, "interval offsets");
+  check_not_null(intervals.offsets.data(), intervals.used_bounded_emitter ? count : count + 1u, "interval offsets");
+  if (intervals.used_bounded_emitter) {
+    check_not_null(intervals.counts.data(), count, "bounded interval counts");
+  }
   check_not_null(intervals.t_start.data(), intervals.interval_count, "interval t_start");
   check_not_null(intervals.t_end.data(), intervals.interval_count, "interval t_end");
   check_not_null(intervals.payload_indices.data(), intervals.interval_count, "interval payload_indices");
@@ -2989,6 +3240,7 @@ void render_volume_from_intervals_cuda(
   cudaStream_t cuda_stream = reinterpret_cast<cudaStream_t>(stream);
   render_volume_from_intervals_kernel<<<grid_size, kBlockSize, 0, cuda_stream>>>(
       intervals.offsets.data(),
+      intervals.used_bounded_emitter ? intervals.counts.data() : nullptr,
       intervals.t_start.data(),
       intervals.t_end.data(),
       intervals.payload_indices.data(),
@@ -3037,7 +3289,10 @@ void render_volume_backward_from_intervals_cuda(
   if (count == 0) {
     return;
   }
-  check_not_null(intervals.offsets.data(), count + 1u, "interval offsets");
+  check_not_null(intervals.offsets.data(), intervals.used_bounded_emitter ? count : count + 1u, "interval offsets");
+  if (intervals.used_bounded_emitter) {
+    check_not_null(intervals.counts.data(), count, "bounded interval counts");
+  }
   check_not_null(intervals.t_start.data(), intervals.interval_count, "interval t_start");
   check_not_null(intervals.t_end.data(), intervals.interval_count, "interval t_end");
   check_not_null(intervals.payload_indices.data(), intervals.interval_count, "interval payload_indices");
@@ -3050,6 +3305,7 @@ void render_volume_backward_from_intervals_cuda(
   cudaStream_t cuda_stream = reinterpret_cast<cudaStream_t>(stream);
   render_volume_backward_from_intervals_kernel<<<grid_size, kBlockSize, 0, cuda_stream>>>(
       intervals.offsets.data(),
+      intervals.used_bounded_emitter ? intervals.counts.data() : nullptr,
       intervals.t_start.data(),
       intervals.t_end.data(),
       intervals.payload_indices.data(),
