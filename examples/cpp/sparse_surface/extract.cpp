@@ -61,6 +61,12 @@ Grid make_grid(Vec minimum, Vec maximum, int resolution, double sample_offset) {
     if (!std::isfinite(minimum[axis]) || !std::isfinite(step[axis]) || step[axis] <= 0.0) {
       throw svo::ValidationError("grid bounds must be finite and increasing");
     }
+    const double limit = std::max(std::abs(minimum[axis]), std::abs(maximum[axis])) +
+                         step[axis] * sample_offset;
+    if (!std::isfinite(limit) ||
+        step[axis] < std::nextafter(limit, std::numeric_limits<double>::infinity()) - limit) {
+      throw svo::ValidationError("grid samples exceed world-coordinate precision");
+    }
   }
   return {minimum + step * sample_offset, step};
 }
@@ -101,7 +107,8 @@ Crossing crossing(Coord a, Coord b, double va, double vb) {
     std::swap(a, b);
     std::swap(va, vb);
   }
-  const double fraction = va / (va - vb);
+  const double span = va - vb;
+  const double fraction = std::isfinite(span) ? va / span : (0.5 * va) / (0.5 * va - 0.5 * vb);
   return {{a, b}, Vec(a) + fraction * Vec(b - a)};
 }
 
@@ -156,9 +163,18 @@ class Contour {
     const double orientation = glm::dot(glm::cross(b.index_position - a.index_position,
                                                   c.index_position - a.index_position), outward);
     if (orientation == 0.0) {
-      return;
+      if (a.edge == b.edge || b.edge == c.edge || c.edge == a.edge) {
+        return;
+      }
+      throw svo::ValidationError("surface crossings exceed grid-coordinate precision");
     }
     std::array indices{vertex(a), vertex(b), vertex(c)};
+    const auto& points = mesh.vertices;
+    const Vec ab = (points[indices[1]] - points[indices[0]]) / grid_.step;
+    const Vec ac = (points[indices[2]] - points[indices[0]]) / grid_.step;
+    if (glm::cross(ab, ac) == Vec(0)) {
+      throw svo::ValidationError("surface crossings exceed world-coordinate precision");
+    }
     if (orientation < 0.0) {
       std::swap(indices[1], indices[2]);
     }
@@ -217,16 +233,31 @@ void contour_cube(Contour& contour, Coord p, Sample sample) {
   contour.cube(p, values);
 }
 
+double radial_length(Vec v) {
+  const double squared = glm::dot(v, v);
+  if (squared >= std::numeric_limits<double>::min() && std::isfinite(squared)) {
+    return std::sqrt(squared);
+  }
+  return std::hypot(v.x, v.y, v.z);
+}
+
 class RadialSearch {
  public:
   RadialSearch(const RadialField& field, Grid grid, Contour& contour)
-      : field_(field), grid_(grid), contour_(contour) {}
+      : field_(field), grid_(grid), contour_(contour),
+        field_scale_(std::max({field.radius, field.half_thickness, std::abs(field.isovalue),
+                               std::abs(grid.origin.x), std::abs(grid.origin.y), std::abs(grid.origin.z),
+                               std::abs(field.center.x), std::abs(field.center.y), std::abs(field.center.z)})) {}
 
   double sample(Vec index) {
     ++contour_.mesh.samples;
-    const double delta = glm::length(grid_.world(index) - field_.center) - field_.radius;
-    return (field_.half_thickness > 0.0 ? std::abs(delta) - field_.half_thickness : delta) -
-           field_.isovalue;
+    const double delta = radial_length(grid_.world(index) - field_.center) - field_.radius;
+    const double value = (field_.half_thickness > 0.0 ? std::abs(delta) - field_.half_thickness : delta) -
+                         field_.isovalue;
+    if (!std::isfinite(value)) {
+      throw svo::ValidationError("analytic radial field value exceeds floating-point range");
+    }
+    return value;
   }
 
   void visit(Coord p, int size) {
@@ -234,11 +265,10 @@ class RadialSearch {
       contour_cube(contour_, p, [&](Coord q) { return sample(Vec(q)); });
       return;
     }
-    const double bound = glm::length(grid_.step * (0.5 * size));
+    const double bound = radial_length(grid_.step * (0.5 * size));
     const double value = sample(Vec(p) + Vec(0.5 * size));
     const double slack = 32.0 * std::numeric_limits<double>::epsilon() *
-                         std::max({1.0, field_.radius, std::abs(value), bound,
-                                   glm::length(grid_.origin), glm::length(field_.center)});
+                         std::max({field_scale_, std::abs(value), bound});
     if (std::abs(value) > bound + slack) {
       ++contour_.mesh.pruned_blocks;
       return;
@@ -252,6 +282,7 @@ class RadialSearch {
   const RadialField& field_;
   Grid grid_;
   Contour& contour_;
+  double field_scale_;
 };
 
 int resolution_of(const svo::Octree& tree) {
@@ -350,16 +381,21 @@ class DensitySearch {
     if (tree_.max_depth() == 0) {
       visit(Coord(0), 1, value(tree_.leaf_payload_indices().front()));
     } else {
-      walk_node<Bits>(nodes, 0, Coord(0), tree_.max_depth() - Bits, visit);
+      std::vector<bool> visited(nodes.size());
+      walk_node<Bits>(nodes, 0, Coord(0), tree_.max_depth() - Bits, visited, visit);
     }
   }
 
   template <int Bits, typename Node, typename Visit>
   void walk_node(const std::vector<Node>& nodes, std::size_t index, Coord origin, int shift,
-                 const Visit& visit) const {
+                 std::vector<bool>& visited, const Visit& visit) const {
     if (shift < 0) {
       throw svo::ValidationError("octree has an internal node at finest depth");
     }
+    if (visited[index]) {
+      throw svo::ValidationError("octree has an internal node with multiple references");
+    }
+    visited[index] = true;
     const auto& node = nodes[index];
     std::size_t leaf = node.payload_base();
     std::size_t internal = node.child_base();
@@ -372,7 +408,7 @@ class DensitySearch {
       if ((node.leaf_mask() & (std::uint64_t{1} << child)) != 0) {
         visit(lo, size, value(tree_.leaf_payload_indices()[leaf++]));
       } else {
-        walk_node<Bits>(nodes, internal++, lo, shift - Bits, visit);
+        walk_node<Bits>(nodes, internal++, lo, shift - Bits, visited, visit);
       }
     }
   }
@@ -405,10 +441,10 @@ class DensitySearch {
         return {background_, 0};
       }
       if ((node.leaf_mask() & bit) != 0) {
-        const auto leaf = node.payload_base() + std::popcount(node.leaf_mask() & (bit - 1));
+        const auto leaf = std::size_t(node.payload_base()) + std::popcount(node.leaf_mask() & (bit - 1));
         return {value(tree_.leaf_payload_indices()[leaf]), 1 << shift};
       }
-      node_index = node.child_base() + std::popcount(node.internal_child_mask() & (bit - 1));
+      node_index = std::size_t(node.child_base()) + std::popcount(node.internal_child_mask() & (bit - 1));
     }
     throw svo::ValidationError("octree has an internal node at finest depth");
   }
@@ -454,7 +490,8 @@ class DensitySearch {
 }  // namespace
 
 Mesh extract_radial(const RadialField& field, Search search) {
-  if (!std::isfinite(glm::length(field.center)) || !std::isfinite(field.radius) ||
+  if (!std::isfinite(field.center.x) || !std::isfinite(field.center.y) || !std::isfinite(field.center.z) ||
+      !std::isfinite(field.radius) ||
       field.radius <= 0.0 || !std::isfinite(field.half_thickness) || field.half_thickness < 0.0 ||
       !std::isfinite(field.isovalue)) {
     throw svo::ValidationError("invalid analytic radial field parameters");

@@ -106,7 +106,8 @@ Stored values strictly above the isovalue count as inside. The background must
 be below the isovalue. Choose the threshold for the specific scene and payload.
 
 Use `--help` for the argument order and `-` as the output for JSON metrics
-without writing an OBJ. Use `sparse` to skip uniform regions or `dense` to scan
+without writing an OBJ. A completed OBJ replaces the destination after the write
+succeeds. Use `sparse` to skip uniform regions or `dense` to scan
 the full lattice with the same contourer. The dense reference is limited to a
 resolution of 256 per axis, corresponding to a maximum octree depth of 8 for
 density scenes.
@@ -119,4 +120,5 @@ level set represents a chosen density threshold, with topology sensitive to the
 threshold and grid spacing. Thin features can be missed, and exact threshold
 ties can produce nonmanifold contacts. Sparse search still emits finest-grid
 triangles, so large above-threshold leaves or high triangle counts can be
-expensive.
+expensive. Extraction reports an error if the grid samples or surface crossings
+are too close to form distinct coordinates in double precision.

@@ -178,6 +178,26 @@ void check_radial(double thickness, double iso) {
   check_radial_coverage(sparse, field, limit);
 }
 
+void check_radial_range() {
+  for (const double scale : {1e-200, 1e200}) {
+    sparse_surface::RadialField field;
+    field.min_bound = glm::dvec3(-2.0 * scale);
+    field.max_bound = glm::dvec3(2.0 * scale);
+    field.center = glm::dvec3(0);
+    field.radius = 1.01 * scale;
+    field.resolution = 16;
+    const auto dense = sparse_surface::extract_radial(field, Search::Dense);
+    auto sparse = sparse_surface::extract_radial(field, Search::Sparse);
+    require(faces(dense) == faces(sparse), "sparse/dense radial range triangles differ");
+    require(sparse.cells < dense.cells / 2, "radial pruning must scale with the field");
+    for (auto& vertex : sparse.vertices) {
+      vertex /= scale;
+    }
+    const auto volumes = check_closed(sparse);
+    require(volumes.size() == 1 && volumes.front() > 0.0, "expected a closed radial surface at either scale");
+  }
+}
+
 svo::SerializedScene density_fixture(svo::BranchingMode branching) {
   svo::BuildOptions options;
   options.max_depth = 4;
@@ -185,8 +205,16 @@ svo::SerializedScene density_fixture(svo::BranchingMode branching) {
   options.root_bounds = {glm::vec3{2, -4, 10}, glm::vec3{6, 4, 26}};
   const std::vector<svo::LeafSpec> leaves{
       {{4, 4, 4}, 2, 3}, {{8, 4, 4}, 3, 1}, {{8, 6, 4}, 4, 1}, {{10, 4, 4}, 4, 0}};
+  constexpr auto coarse = std::uint64_t{1} << 21;  // [4,8) on each axis
+  constexpr auto internal = std::uint64_t{1} << 22;  // starts at (8,4,4)
+  constexpr auto fine = (std::uint64_t{1} << 0) | (std::uint64_t{1} << 8) | (std::uint64_t{1} << 63);
+  // The voxel builder emits only finest leaves for Wide4. Exercise mixed-depth
+  // V1 descriptors directly, including the last bit of the 64-child mask.
   auto tree = branching == svo::BranchingMode::Wide4
-      ? svo::Octree::from_voxels_cpu({{4, 4, 4}, {5, 4, 4}, {6, 4, 4}}, {3, 1, 0}, options)
+      ? svo::Octree(4, svo::Device::CPU, options.root_bounds, branching, {},
+                    {svo::WideNodeDescriptor::pack(coarse | internal, coarse, 1, 0),
+                     svo::WideNodeDescriptor::pack(fine, fine, 0, 1)},
+                    {3, 1, 1, 0})
       : svo::Octree::from_leaf_specs_cpu(leaves, options);
   const float values[] = {0.5f, 0.875f, 0.0f, 1.0f};
   svo::SerializedArray density{"sigma", svo::SerializedArrayDType::Float32, {4, 1}, {}};
@@ -199,9 +227,7 @@ void check_density(const svo::SerializedScene& scene) {
   const auto sparse = sparse_surface::extract_density(scene, "sigma", 0.5, 0.0, Search::Sparse);
   const auto dense = sparse_surface::extract_density(scene, "sigma", 0.5, 0.0, Search::Dense);
   require(faces(sparse) == faces(dense), "sparse/dense density triangles differ");
-  if (scene.tree.branching() == svo::BranchingMode::Octree8) {
-    require(sparse.mixed_depth_cells > 0, "fixture did not cross mixed-depth cells");
-  }
+  require(sparse.mixed_depth_cells > 0, "fixture did not cross mixed-depth cells");
   require(sparse.cells < dense.cells, "density path scanned the full bounded volume");
   const auto volumes = check_closed(sparse);
   require(volumes.size() == 1 && volumes.front() > 0.0, "expected one outward density component");
@@ -244,6 +270,46 @@ void check_padding() {
   }
 }
 
+void check_density_grid_precision() {
+  auto scene = density_fixture(svo::BranchingMode::Octree8);
+  svo::BuildOptions options;
+  options.max_depth = 30;
+  options.root_bounds = {glm::vec3{1, 0, 0}, glm::vec3{std::nextafter(1.0f, 2.0f), 1, 1}};
+  scene.tree = svo::Octree::from_voxels_cpu({{0, 0, 0}}, {3}, options);
+  try {
+    (void)sparse_surface::extract_density(scene, "sigma", 0.5, 0.0, Search::Sparse);
+    require(false, "indistinguishable world-space samples should be rejected");
+  } catch (const svo::ValidationError&) {
+  }
+
+  options = {};
+  options.max_depth = 3;
+  scene.tree = svo::Octree::from_voxels_cpu({{4, 4, 4}}, {3}, options);
+  for (Search search : {Search::Sparse, Search::Dense}) {
+    try {
+      (void)sparse_surface::extract_density(scene, "sigma", std::nextafter(1.0, 0.0), 0.0, search);
+      require(false, "indistinguishable surface crossings should be rejected");
+    } catch (const svo::ValidationError&) {
+    }
+  }
+}
+
+void check_shared_descriptors() {
+  auto scene = density_fixture(svo::BranchingMode::Octree8);
+  scene.tree = svo::Octree(
+      3, svo::Device::CPU, svo::default_root_bounds(),
+      {svo::NodeDescriptor::pack(3, 0, 1, 0), svo::NodeDescriptor::pack(1, 0, 3, 0),
+       svo::NodeDescriptor::pack(1, 0, 3, 0), svo::NodeDescriptor::pack(1, 1, 0, 0)},
+      {0});
+  for (Search search : {Search::Sparse, Search::Dense}) {
+    try {
+      (void)sparse_surface::extract_density(scene, "sigma", 0.5, 0.0, search);
+      require(false, "shared internal descriptors should be rejected");
+    } catch (const svo::ValidationError&) {
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -255,13 +321,17 @@ int main(int argc, char** argv) {
     require(argc == 1, "unexpected test arguments");
     check_radial(0.0, 0.017);
     check_radial(0.071, -0.009);
-    check_density(density_fixture(svo::BranchingMode::Wide4));
+    check_radial_range();
     const auto path = std::filesystem::path("sparse_surface_test_fixture.svo");
-    svo::save_svo(path.string(), density_fixture(svo::BranchingMode::Octree8));
-    const auto scene = svo::load_svo(path.string());
-    std::filesystem::remove(path);
-    check_density(scene);
+    for (const auto branching : {svo::BranchingMode::Octree8, svo::BranchingMode::Wide4}) {
+      svo::save_svo(path.string(), density_fixture(branching));
+      const auto scene = svo::load_svo(path.string());
+      std::filesystem::remove(path);
+      check_density(scene);
+    }
     check_padding();
+    check_density_grid_precision();
+    check_shared_descriptors();
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

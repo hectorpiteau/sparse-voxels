@@ -9,6 +9,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -44,22 +45,68 @@ Search parse_search(std::string_view text) {
   throw std::invalid_argument("search must be sparse or dense");
 }
 
-void write_obj(const char* path, const Mesh& mesh) {
-  std::ofstream out(path);
-  if (!out) {
-    throw std::runtime_error("failed to open OBJ output: " + std::string(path));
+std::filesystem::path obj_destination(std::filesystem::path path) {
+  if (path == "-") {
+    return path;
   }
-  out << std::setprecision(std::numeric_limits<double>::max_digits10);
-  for (const auto& point : mesh.vertices) {
-    out << "v " << point.x << ' ' << point.y << ' ' << point.z << '\n';
+  if (std::filesystem::is_symlink(path)) {
+    path = std::filesystem::canonical(path);
   }
-  for (const auto& triangle : mesh.triangles) {
-    out << "f " << triangle[0] + 1 << ' ' << triangle[1] + 1 << ' ' << triangle[2] + 1 << '\n';
+  if (const auto status = std::filesystem::status(path);
+      std::filesystem::exists(status) && !std::filesystem::is_regular_file(status)) {
+    throw std::invalid_argument("OBJ output must be a regular file: " + path.string());
   }
-  out.close();
-  if (!out) {
-    throw std::runtime_error("failed to write OBJ: " + std::string(path));
+  return path;
+}
+
+void write_obj(const std::filesystem::path& path, const Mesh& mesh) {
+  namespace fs = std::filesystem;
+  const auto status = fs::status(path);
+  std::random_device random;
+  fs::path directory;
+  fs::path staged;
+  // Use the destination filesystem for the final rename and reserve the
+  // staging directory exclusively so concurrent exports get separate files.
+  for (int attempt = 0; attempt < 16; ++attempt) {
+    directory = path.parent_path() / (".svo-surface-" + std::to_string(random()));
+    staged = directory / "surface.obj";
+    if (fs::create_directory(directory)) {
+      break;
+    }
+    if (attempt == 15) {
+      throw std::runtime_error("could not reserve an OBJ staging directory: " + path.string());
+    }
   }
+  const auto cleanup = [&] {
+    std::error_code error;
+    fs::remove(staged, error);
+    fs::remove(directory, error);
+  };
+  try {
+    fs::permissions(directory, fs::perms::owner_all);
+    std::ofstream out;
+    out.exceptions(std::ios::failbit | std::ios::badbit);
+    out.open(staged);
+    out << std::setprecision(std::numeric_limits<double>::max_digits10);
+    for (const auto& point : mesh.vertices) {
+      out << "v " << point.x << ' ' << point.y << ' ' << point.z << '\n';
+    }
+    for (const auto& triangle : mesh.triangles) {
+      out << "f " << triangle[0] + 1 << ' ' << triangle[1] + 1 << ' ' << triangle[2] + 1 << '\n';
+    }
+    out.close();
+    if (fs::is_regular_file(status)) {
+      fs::permissions(staged, status.permissions() & fs::perms::all);
+    }
+    fs::rename(staged, path);
+  } catch (const std::ios_base::failure&) {
+    cleanup();
+    throw std::runtime_error("failed to write OBJ: " + path.string());
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+  cleanup();
 }
 
 double edge_distance_squared(Vec a, Vec b) {
@@ -130,9 +177,9 @@ void print_metrics(const Mesh& mesh, double mesh_ms, double load_ms, Search sear
   std::cout << "}\n";
 }
 
-void emit(const char* output, const Mesh& mesh, double mesh_ms, double load_ms, Search search,
+void emit(const std::filesystem::path& output, const Mesh& mesh, double mesh_ms, double load_ms, Search search,
           const RadialField* field = nullptr) {
-  if (std::string_view(output) != "-") {
+  if (output != "-") {
     write_obj(output, mesh);
   }
   print_metrics(mesh, mesh_ms, load_ms, search, field);
@@ -160,15 +207,17 @@ int main(int argc, char** argv) {
       field.isovalue = parse<double>(argv[3]);
       field.half_thickness = kind == "shell" ? 0.071 : 0.0;
       const Search search = parse_search(argv[4]);
+      const auto output = obj_destination(argv[5]);
       const auto start = Clock::now();
       const auto mesh = sparse_surface::extract_radial(field, search);
-      emit(argv[5], mesh, elapsed_ms(start), 0.0, search, &field);
+      emit(output, mesh, elapsed_ms(start), 0.0, search, &field);
     } else if (argc == 8 && kind == "density") {
       const auto isovalue = parse<double>(argv[4]);
       const auto background = parse<double>(argv[5]);
       const Search search = parse_search(argv[6]);
-      if (std::string_view(argv[7]) != "-" && std::filesystem::exists(argv[7]) &&
-          std::filesystem::equivalent(argv[2], argv[7])) {
+      const auto output = obj_destination(argv[7]);
+      if (output != "-" && std::filesystem::exists(output) &&
+          std::filesystem::equivalent(argv[2], output)) {
         throw std::invalid_argument("the input scene and OBJ output refer to the same file");
       }
       const auto load_start = Clock::now();
@@ -176,7 +225,7 @@ int main(int argc, char** argv) {
       const double load_ms = elapsed_ms(load_start);
       const auto start = Clock::now();
       const auto mesh = sparse_surface::extract_density(scene, argv[3], isovalue, background, search);
-      emit(argv[7], mesh, elapsed_ms(start), load_ms, search);
+      emit(output, mesh, elapsed_ms(start), load_ms, search);
     } else {
       usage(std::cerr);
       return 2;
