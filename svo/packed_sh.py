@@ -49,9 +49,18 @@ def _pack(base: np.ndarray, sh: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     blocks = values.reshape(groups, _BLOCK_ROWS, fields)
     levels = np.array([(1 << width) - 1 for width in _WIDTHS], dtype=np.float32)
     with np.errstate(over="ignore", invalid="ignore"):
-        affine[..., 0] = blocks.min(axis=1)
-        offsets = affine[..., 0].astype(np.float32)
-        affine[..., 1] = np.maximum(0, blocks.max(axis=1) - offsets) / levels
+        minima = blocks.min(axis=1)
+        maxima = blocks.max(axis=1)
+        offset_half = affine[..., 0]
+        offset_half[...] = minima
+        offsets = offset_half.astype(np.float32)
+        # Use the lower FP16 neighbor when rounding up would collapse a
+        # varying block to a single value.
+        next_lower = np.nextafter(offset_half, np.float16(-np.inf))
+        use_lower = (minima < maxima) & (maxima <= offsets) & np.isfinite(offset_half) & np.isfinite(next_lower)
+        np.copyto(offset_half, next_lower, where=use_lower)
+        offsets = offset_half.astype(np.float32)
+        affine[..., 1] = np.maximum(0, maxima - offsets) / levels
     if not np.isfinite(affine).all():
         raise ValueError("SH coefficient range exceeds FP16 affine calibration")
 
@@ -129,6 +138,8 @@ class PackedSHScene:
 
         if not torch.cuda.is_available():
             raise RuntimeError("packed SH rendering requires CUDA-enabled PyTorch")
+        if torch.cuda.is_current_stream_capturing():
+            raise ValueError("packed SH upload requires a stream outside CUDA graph capture")
         owner = _svo._upload_packed_sh(self._tree, self._sigma, self._words, self._affine)
         return _CudaPackedSHScene(owner)
 

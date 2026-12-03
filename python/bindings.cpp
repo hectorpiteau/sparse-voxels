@@ -8,6 +8,7 @@
 #include <cstring>
 #include <cstdint>
 #include <limits>
+#include <list>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -512,15 +513,22 @@ svo::SerializedArray serialized_array_from_numpy(const std::string& name, py::ar
 }
 
 py::array serialized_array_to_numpy(const svo::SerializedArray& array) {
+  const py::dtype dtype = serialized_numpy_dtype(array.dtype);
+  constexpr auto max_size = static_cast<std::uint64_t>(std::numeric_limits<py::ssize_t>::max());
+  auto span = static_cast<std::uint64_t>(dtype.itemsize());
   std::vector<py::ssize_t> shape;
   shape.reserve(array.shape.size());
   for (const std::uint64_t dim : array.shape) {
-    if (dim > static_cast<std::uint64_t>(std::numeric_limits<py::ssize_t>::max())) {
-      throw py::value_error("serialized payload array dimension is too large for Python");
+    // NumPy's dimension and stride arithmetic must fit even for empty arrays.
+    if (dim != 0 && span > max_size / dim) {
+      throw py::value_error("serialized payload array shape is too large for NumPy");
+    }
+    if (dim != 0) {
+      span *= dim;
     }
     shape.push_back(static_cast<py::ssize_t>(dim));
   }
-  py::array output(serialized_numpy_dtype(array.dtype), shape);
+  py::array output(dtype, shape);
   if (!array.data.empty()) {
     std::memcpy(output.mutable_data(), array.data.data(), array.data.size());
   }
@@ -1458,10 +1466,32 @@ class CudaVoxelAdjacencyOwner {
   svo::VoxelAdjacencyDeviceView view_;
 };
 
+struct PendingPackedSHRender {
+  PendingPackedSHRender(const py::object& origins, const py::object& directions)
+      : rays(py::make_tuple(origins, directions)) {
+    check_cuda(cudaEventCreateWithFlags(&finished, cudaEventDisableTiming), "cudaEventCreateWithFlags");
+  }
+
+  ~PendingPackedSHRender() { (void)cudaEventDestroy(finished); }
+
+  PendingPackedSHRender(const PendingPackedSHRender&) = delete;
+  PendingPackedSHRender& operator=(const PendingPackedSHRender&) = delete;
+
+  py::tuple rays;
+  cudaEvent_t finished = nullptr;
+};
+
 struct CudaPackedSHPayload {
+  ~CudaPackedSHPayload() {
+    for (const auto& render : pending_renders) {
+      (void)cudaEventSynchronize(render.finished);
+    }
+  }
+
   svo::DeviceBuffer<float> sigma;
   svo::DeviceBuffer<std::uint32_t> words;
   svo::DeviceBuffer<std::uint32_t> affine;
+  std::list<PendingPackedSHRender> pending_renders;
 };
 
 class CudaOctreeOwner {
@@ -1560,7 +1590,9 @@ class CudaOctreeOwner {
     py::object torch = import_torch();
     check_torch_float32_tensor(torch, origins, "origins", device_index_);
     check_torch_float32_tensor(torch, directions, "directions", device_index_);
-    if (py::cast<bool>(origins.attr("requires_grad")) || py::cast<bool>(directions.attr("requires_grad"))) {
+    const py::object unpack_dual = torch.attr("autograd").attr("forward_ad").attr("unpack_dual");
+    if (py::cast<bool>(origins.attr("requires_grad")) || py::cast<bool>(directions.attr("requires_grad")) ||
+        !unpack_dual(origins).attr("tangent").is_none() || !unpack_dual(directions).attr("tangent").is_none()) {
       throw py::value_error("packed SH inference requires rays without gradients");
     }
     if (py::cast<bool>(origins.attr("is_neg")()) || py::cast<bool>(directions.attr("is_neg")())) {
@@ -1570,36 +1602,59 @@ class CudaOctreeOwner {
     if (ray_shape != torch_shape(directions)) {
       throw py::value_error("origins and directions must have the same shape");
     }
-    const std::size_t count = checked_torch_point_count(ray_shape, "origins");
+    const bool single_ray = ray_shape.size() == 1 && ray_shape.front() == 3;
+    const std::size_t count = single_ray ? 1u : checked_torch_point_count(ray_shape, "origins");
     const auto depth_shape = tuple_from_shape(torch_point_leading_shape(ray_shape));
     const auto options = render_options_from_python(
         near_plane, far_plane, background_color, early_stop_transmittance, false, true);
 
     py::object device = origins.attr("device");
+    py::object current_stream = torch.attr("cuda").attr("current_stream")(device);
+    const auto stream = reinterpret_cast<cudaStream_t>(
+        py::cast<std::uintptr_t>(current_stream.attr("cuda_stream")));
+    CudaDeviceGuard guard(device_index_);
+    cudaStreamCaptureStatus capture_status;
+    check_cuda(cudaStreamIsCapturing(stream, &capture_status), "cudaStreamIsCapturing");
+    if (capture_status != cudaStreamCaptureStatusNone) {
+      throw py::value_error("packed SH rendering requires a stream outside CUDA graph capture");
+    }
+
     py::object float32 = torch.attr("float32");
     py::object rgb = torch_empty_like_device(torch, tuple_from_shape(ray_shape), float32, device);
     py::object depth = torch_empty_like_device(torch, depth_shape, float32, device);
     py::object opacity = torch_empty_like_device(torch, depth_shape, float32, device);
-    py::object current_stream = torch.attr("cuda").attr("current_stream")(device);
-    const auto stream = reinterpret_cast<svo::CudaStreamHandle>(
-        py::cast<std::uintptr_t>(current_stream.attr("cuda_stream")));
-    // The Torch allocator needs to know which stream reads the borrowed ray storage.
-    origins.attr("record_stream")(current_stream);
-    directions.attr("record_stream")(current_stream);
+    auto& pending = packed_sh_->pending_renders;
+    pending.remove_if([](const PendingPackedSHRender& render) {
+      const auto status = cudaEventQuery(render.finished);
+      if (status == cudaErrorNotReady) {
+        return false;
+      }
+      check_cuda(status, "cudaEventQuery");
+      return true;
+    });
+    if (count == 0) {
+      return py::make_tuple(rgb, depth, opacity);
+    }
     const auto* origin_data = reinterpret_cast<const glm::vec3*>(torch_data_ptr(origins));
     const auto* direction_data = reinterpret_cast<const glm::vec3*>(torch_data_ptr(directions));
     auto* rgb_data = reinterpret_cast<glm::vec3*>(torch_data_ptr(rgb));
     auto* depth_data = reinterpret_cast<float*>(torch_data_ptr(depth));
     auto* opacity_data = reinterpret_cast<float*>(torch_data_ptr(opacity));
 
-    CudaDeviceGuard guard(device_index_);
-    {
-      py::gil_scoped_release release;
+    // Keep the tensor owners alive through the kernel, including external
+    // CUDA storage that the PyTorch allocator cannot track with record_stream.
+    const auto render = pending.emplace(pending.end(), origins, directions);
+    try {
       svo::render_volume_packed_sh_cuda(
           device_nodes_.data(), device_nodes_.size(), device_leaf_payload_indices_.data(),
           device_leaf_payload_indices_.size(), host_octree_.max_depth(), host_octree_.root_bounds(),
           origin_data, direction_data, packed_sh_->sigma.data(), {packed_sh_->words.data(), packed_sh_->affine.data()},
           rgb_data, depth_data, opacity_data, count, packed_sh_->sigma.size(), options, stream);
+      check_cuda(cudaEventRecord(render->finished, stream), "cudaEventRecord");
+    } catch (...) {
+      (void)cudaStreamSynchronize(stream);
+      pending.erase(render);
+      throw;
     }
     return py::make_tuple(rgb, depth, opacity);
   }

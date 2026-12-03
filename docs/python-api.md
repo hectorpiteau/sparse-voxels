@@ -159,10 +159,12 @@ Outputs follow the ray batch shape and use the current PyTorch CUDA stream.
 When using multiple streams, establish dependencies for the ray producers and
 output consumers with the usual PyTorch stream waits.
 
-Packed rendering is forward-only. It supports the direct Octree8 traversal,
-near and far planes, background color, and early stopping. Coefficient fitting
-uses the original floating-point parameters. See the [packed file
-layout](file-format.md#packed-sh-inference-scenes).
+A single ray with shape `(3,)` returns RGB with shape `(3,)` and scalar
+depth and opacity. Packed rendering requires rays without gradients. Upload
+and render on a stream outside CUDA graph capture. Packed rendering supports
+direct Octree8 traversal, near and far planes, background color, and early
+stopping. Coefficient fitting uses the original floating-point parameters.
+See the [packed file layout](file-format.md#packed-sh-inference-scenes).
 
 ## Adaptive Refinement
 

@@ -7,6 +7,7 @@ import pytest
 from svo._svo import _load_svo, _save_svo
 
 import svo
+from svo.packed_sh import _pack
 
 
 def _scene_inputs():
@@ -47,6 +48,22 @@ def test_packed_file_roundtrip_and_bit_layout(tmp_path):
     assert words[64] == 0 and not affine[1, :, 1].any()
     with pytest.raises(svo.ValidationError, match='PackedSHScene'):
         svo.load(path)
+
+
+def test_packed_affine_preserves_variation_below_rounded_offset():
+    base = np.full((2, 3), 16008, dtype=np.float32)
+    sh = np.zeros((2, 3, 3), dtype=np.float32)
+    sh[:, 0, 0] = [32761, 32767]
+
+    words, affine = _pack(base, sh)
+    codes = ((words >> 14) & 3).astype(np.float32)
+    offset, scale = affine[0, 3].astype(np.float32)
+    decoded = offset + scale * codes
+    basis = np.float32(math.sqrt(3 / (4 * math.pi)))
+    fitted_red = 1 / (1 + np.exp(basis * sh[:, 0, 0] - base[:, 0]))
+    packed_red = 1 / (1 + np.exp(basis * decoded - base[:, 0]))
+    assert codes[0] != codes[1]
+    np.testing.assert_allclose(packed_red, fitted_red, atol=.12)
 
 
 def test_packed_save_preserves_previous_file_on_error(tmp_path, monkeypatch):
@@ -128,11 +145,114 @@ def test_malformed_packed_checkpoint(tmp_path, bad):
         svo.PackedSHScene.load(path)
 
 
+def test_empty_packed_affine_rejects_overflowing_numpy_strides(tmp_path):
+    tree = svo.Octree.from_voxels(np.empty((0, 3), dtype=np.int32), max_depth=1)
+    scene = svo.PackedSHScene(
+        tree, np.empty(0, dtype=np.float32), np.empty((0, 3), dtype=np.float32),
+        np.empty((0, 3, 3), dtype=np.float32),
+    )
+    path = tmp_path / 'empty-packed.svo'
+    scene.save(path)
+    assert svo.PackedSHScene.load(path).tree.num_leaves == 0
+
+    data = bytearray(path.read_bytes())
+    affine_name = b'packed_sh_l1_v1_affine'
+    shape_offset = data.index(affine_name) + len(affine_name) + 4 + 8
+    struct.pack_into('<QQQ', data, shape_offset, 0, 1 << 61, 16)
+    path.write_bytes(data)
+    with pytest.raises(ValueError, match='shape is too large for NumPy'):
+        svo.PackedSHScene.load(path)
+
+
 def _torch_cuda():
     torch = pytest.importorskip('torch')
     if not svo.cuda_enabled() or not torch.cuda.is_available():
         pytest.skip('CUDA extension and CUDA Torch are required')
     return torch
+
+
+def _unit_root_scene():
+    tree = svo.Octree.from_voxels(np.zeros((1, 3), dtype=np.int32), max_depth=0)
+    return svo.PackedSHScene(
+        tree, np.ones(1, dtype=np.float32), np.zeros((1, 3), dtype=np.float32),
+        np.zeros((1, 3, 3), dtype=np.float32),
+    )
+
+
+def _unit_root_rays(torch):
+    return torch.tensor([[-1., .5, .5]], device='cuda'), torch.tensor([[1., 0, 0]], device='cuda')
+
+
+def test_cuda_packed_accepts_single_ray():
+    torch = _torch_cuda()
+    packed = _unit_root_scene().to('cuda')
+    origin, direction = _unit_root_rays(torch)
+    batched = packed.render(origin, direction)
+    single = packed.render(origin[0], direction[0])
+
+    assert tuple(value.shape for value in single) == ((3,), (), ())
+    for value, reference in zip(single, batched, strict=True):
+        torch.testing.assert_close(value, reference[0])
+    assert single[2].item() == pytest.approx(1 - math.exp(-1))
+
+
+def test_cuda_packed_rejects_forward_ad_rays():
+    torch = _torch_cuda()
+    packed = _unit_root_scene().to('cuda')
+    origin, direction = _unit_root_rays(torch)
+    with torch.autograd.forward_ad.dual_level():
+        dual_origin = torch.autograd.forward_ad.make_dual(origin, torch.ones_like(origin))
+        dual_direction = torch.autograd.forward_ad.make_dual(direction, torch.ones_like(direction))
+        with pytest.raises(ValueError, match='without gradients'):
+            packed.render(dual_origin, direction)
+        with pytest.raises(ValueError, match='without gradients'):
+            packed.render(origin, dual_direction)
+    if hasattr(torch, 'func'):
+        with pytest.raises(ValueError, match='without gradients'):
+            torch.func.jvp(lambda ray: packed.render(ray, direction), (origin,), (torch.ones_like(origin),))
+
+
+def test_cuda_packed_rejects_graph_capture_without_invalidating_it():
+    torch = _torch_cuda()
+    scene = _unit_root_scene()
+    packed = scene.to('cuda')
+    origin, direction = _unit_root_rays(torch)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        with pytest.raises(ValueError, match='upload requires a stream outside CUDA graph capture'):
+            scene.to('cuda')
+        with pytest.raises(ValueError, match='rendering requires a stream outside CUDA graph capture'):
+            packed.render(origin, direction)
+        result = direction + 1
+    del packed
+
+    graph.replay()
+    torch.testing.assert_close(result, torch.tensor([[2., 1., 1.]], device='cuda'))
+
+
+def test_cuda_packed_keeps_dlpack_rays_live():
+    torch = _torch_cuda()
+    packed = _unit_root_scene().to('cuda')
+    origins = torch.full((32768, 3), .5, device='cuda')
+    origins[:, 0] = -1
+    directions = torch.zeros_like(origins)
+    directions[:, 0] = 1
+    borrowed_origins = torch.from_dlpack(torch.utils.dlpack.to_dlpack(origins))
+    borrowed_directions = torch.from_dlpack(torch.utils.dlpack.to_dlpack(directions))
+    del origins, directions
+
+    source = torch.cuda.current_stream()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(source)
+    with torch.cuda.stream(stream):
+        torch.cuda._sleep(200_000_000)
+        _, _, opacity = packed.render(borrowed_origins, borrowed_directions)
+    del borrowed_origins, borrowed_directions
+    # Try to recycle the producer allocations while the consumer is pending.
+    churn = [torch.full((32768, 3), -2., device='cuda') for _ in range(8)]
+    source.wait_stream(stream)
+    torch.testing.assert_close(opacity, torch.full_like(opacity, 1 - math.exp(-1)))
+    del churn
 
 
 def test_cuda_packed_multileaf_parity_and_lifetimes(tmp_path):
