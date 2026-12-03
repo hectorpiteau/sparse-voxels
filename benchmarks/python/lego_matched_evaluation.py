@@ -11,6 +11,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
@@ -100,6 +101,7 @@ def read_reference(path, size):
     from examples.python.nerf_helpers import composite_rgba_white
 
     with Image.open(path) as image:
+        image_aspect = image.width / image.height
         rgba = np.asarray(image.convert("RGBA"), dtype=np.float32) / 255.0
     # Resample composited RGB and alpha separately so hidden RGB stays invisible.
     reference = np.concatenate((composite_rgba_white(rgba), rgba[..., 3:]), axis=-1)
@@ -108,7 +110,7 @@ def read_reference(path, size):
             np.asarray(Image.fromarray(channel).resize((size, size), Image.Resampling.BOX))
             for channel in np.moveaxis(reference, -1, 0)
         ], axis=-1)
-    return reference[..., :3], reference[..., 3]
+    return reference[..., :3], reference[..., 3], image_aspect
 
 
 def prepare_views(data, split, view_ids, size, *, scene_scale=1.0):
@@ -118,9 +120,9 @@ def prepare_views(data, split, view_ids, size, *, scene_scale=1.0):
     views = []
     for index in parse_views(view_ids, len(frames)):
         frame = frames[index]
-        rgb, alpha = read_reference(frame.image_path, size)
+        rgb, alpha, image_aspect = read_reference(frame.image_path, size)
         origins, directions = camera_rays_from_blender(
-            frame.transform_matrix, width=size, height=size, camera_angle_x=angle,
+            frame.transform_matrix, width=size, height=size, camera_angle_x=angle, image_aspect=image_aspect,
         )
         views.append(View(index, frame.image_path, frame.transform_matrix, rgb, alpha,
                           (origins.reshape(-1, 3), directions.reshape(-1, 3))))
@@ -148,6 +150,9 @@ def load_scene(path, device):
     color = loaded.payloads.get("color")
     if sigma is None or sigma.ndim != 1 or color is None or color.shape != (len(sigma), 3):
         raise ValueError(f"{path} requires sigma (P,) and color (P, 3) payloads")
+    for name, payload in (("sigma", sigma), ("color", color)):
+        if not np.isfinite(payload).all():
+            raise ValueError(f"{path} requires {name} payload values to be finite")
     metadata = {
         "path": str(path.resolve()),
         "sha256": sha256(path),
@@ -341,37 +346,52 @@ def evaluate(args):
     pairs, device_metrics = render_views(
         scenes, views, device=args.device, chunk=args.render_chunk, warmups=args.warmups, repeats=args.repeats,
     )
-    args.output.mkdir(parents=True, exist_ok=False)
-    rows = [write_view(args.output, args.split, view, pair, args.max_delta_e)
-            for view, pair in zip(views, pairs, strict=True)]
-    metrics = {
-        "split": args.split,
-        "view_ids": [view.index for view in views],
-        "camera_angle_x": angle,
-        "scene_scale": args.scene_scale,
-        "transforms_sha256": sha256(args.data / f"transforms_{args.split}.json"),
-        "resolution": [args.size, args.size],
-        "device": args.device,
-        **device_metrics,
-        "render_chunk": args.render_chunk,
-        "warmups_first_view_per_model": args.warmups,
-        "repeats_per_view_per_model": args.repeats,
-        "render_settings": RENDER_SETTINGS,
-        "reference_alpha_threshold": MASK_THRESHOLD,
-        "opacity_threshold": MASK_THRESHOLD,
-        "color_difference": "CIELAB D65 Delta E76 between clipped sRGB renders",
-        "display_scale": (LEVELS * args.max_delta_e).tolist(),
-        "models": models,
-        "views": rows,
-        "summary": summarize(rows),
-    }
-    metrics_path = args.output / "metrics.json"
-    metrics_path.write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    report(metrics_path)
-    print(metrics_path)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=args.output.parent, prefix=".lego-evaluation-") as directory:
+        staging = Path(directory) / "output"
+        staging.mkdir()
+        rows = [write_view(staging, args.split, view, pair, args.max_delta_e)
+                for view, pair in zip(views, pairs, strict=True)]
+        metrics = {
+            "split": args.split,
+            "view_ids": [view.index for view in views],
+            "camera_angle_x": angle,
+            "scene_scale": args.scene_scale,
+            "transforms_sha256": sha256(args.data / f"transforms_{args.split}.json"),
+            "resolution": [args.size, args.size],
+            "device": args.device,
+            **device_metrics,
+            "render_chunk": args.render_chunk,
+            "warmups_first_view_per_model": args.warmups,
+            "repeats_per_view_per_model": args.repeats,
+            "render_settings": RENDER_SETTINGS,
+            "reference_alpha_threshold": MASK_THRESHOLD,
+            "opacity_threshold": MASK_THRESHOLD,
+            "color_difference": "CIELAB D65 Delta E76 between clipped sRGB renders",
+            "display_scale": (LEVELS * args.max_delta_e).tolist(),
+            "models": models,
+            "views": rows,
+            "summary": summarize(rows),
+        }
+        metrics_path = staging / "metrics.json"
+        metrics_path.write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        write_report(metrics_path, staging)
+        if args.output.exists():
+            raise FileExistsError(f"Output directory already exists: {args.output}")
+        staging.rename(args.output)
+    print(args.output / "metrics.json")
 
 
 def report(metrics_path):
+    folder = metrics_path.parent
+    with TemporaryDirectory(dir=folder, prefix=".lego-report-") as directory:
+        staging = Path(directory)
+        write_report(metrics_path, staging)
+        for page in sorted(staging.iterdir()):
+            page.replace(folder / page.name)
+
+
+def write_report(metrics_path, destination):
     from PIL import Image, ImageDraw, ImageFont
 
     payload = json.loads(metrics_path.read_text(encoding="utf-8"))
@@ -430,7 +450,7 @@ def report(metrics_path):
             draw.line((x, legend_y + 14, x, legend_y + 18), fill=foreground)
             draw.text((x, legend_y + 20), tick, font=tick_font, fill=foreground, anchor="mt")
         suffix = "" if len(views) <= 8 else f"_{start // 8 + 1:02d}"
-        canvas.save(folder / f"comparison{suffix}.png")
+        canvas.save(destination / f"comparison{suffix}.png")
 
 
 def main(argv=None):

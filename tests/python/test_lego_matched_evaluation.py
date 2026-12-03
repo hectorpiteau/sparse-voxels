@@ -119,9 +119,128 @@ def test_reference_resizing_composites_before_filtering(tmp_path):
     rgba[0, 0] = [0, 0, 0, 255]
     path = tmp_path / "frame.png"
     pillow.fromarray(rgba).save(path)
-    rgb, alpha = benchmark.read_reference(path, 1)
+    rgb, alpha, image_aspect = benchmark.read_reference(path, 1)
+    assert image_aspect == 1.0
     np.testing.assert_array_equal(rgb, [[[0.75, 0.75, 0.75]]])
     np.testing.assert_array_equal(alpha, [[0.25]])
+
+
+def test_rectangular_reference_preserves_camera_field_of_view(tmp_path):
+    pillow = pytest.importorskip("PIL.Image")
+
+    from benchmarks.python import lego_matched_evaluation as benchmark
+    from examples.python.nerf_helpers import camera_rays_from_blender
+
+    width, height, size = 6, 2, 2
+    pillow.new("RGBA", (width, height)).save(tmp_path / "frame.png")
+    pose = np.eye(4)
+    angle = 0.5
+    (tmp_path / "transforms_test.json").write_text(json.dumps({
+        "camera_angle_x": angle,
+        "frames": [{"file_path": "frame", "transform_matrix": pose.tolist()}],
+    }))
+    _, views = benchmark.prepare_views(tmp_path, "test", "0", size)
+    _, original_directions = camera_rays_from_blender(pose, width=width, height=height, camera_angle_x=angle)
+    # The centers of the two three-pixel-wide source boxes are at columns 1 and 4.
+    np.testing.assert_allclose(
+        views[0].rays[1].reshape(size, size, 3), original_directions[:, [1, 4], :], atol=1e-7,
+    )
+
+
+@pytest.mark.parametrize("filename", ["scene.svo", "scene.svb"])
+@pytest.mark.parametrize("payload", ["sigma", "color"])
+def test_nonfinite_checkpoint_payload_is_rejected(tmp_path, filename, payload):
+    import svo
+    from benchmarks.python import lego_matched_evaluation as benchmark
+
+    tree = svo.Octree.from_voxels(np.array([[0, 0, 0]], dtype=np.int32), max_depth=1)
+    payloads = {"sigma": np.array([3], dtype=np.float32), "color": np.array([[0.3, 0.4, 0.5]], dtype=np.float32)}
+    payloads[payload].flat[0] = np.inf
+    path = tmp_path / filename
+    if path.suffix == ".svo":
+        svo.save(path, tree, payloads)
+    else:
+        svo.save_brick_grid(path, svo.BrickGrid.from_octree(tree, directory="hash"), payloads)
+    with pytest.raises(ValueError, match=rf"{payload}.*finite"):
+        benchmark.load_scene(path, "cuda")
+
+
+def test_evaluate_can_retry_after_report_write_failure(tmp_path, monkeypatch):
+    pillow = pytest.importorskip("PIL.Image")
+    import svo
+    from benchmarks.python import lego_matched_evaluation as benchmark
+
+    tree = svo.Octree.from_voxels(np.array([[0, 0, 0]], dtype=np.int32), max_depth=0)
+    checkpoint = tmp_path / "scene.svo"
+    svo.save(checkpoint, tree, {
+        "sigma": np.array([3], dtype=np.float32),
+        "color": np.array([[0.3, 0.4, 0.5]], dtype=np.float32),
+    })
+    pillow.new("RGBA", (2, 2)).save(tmp_path / "frame.png")
+    (tmp_path / "transforms_test.json").write_text(json.dumps({
+        "camera_angle_x": 0.5,
+        "frames": [{"file_path": "frame", "transform_matrix": np.eye(4).tolist()}],
+    }))
+    output = tmp_path / "nested" / "output"
+    command = [
+        "evaluate", "--device", "cpu", "--data", str(tmp_path), "--views", "0", "--size", "2",
+        "--warmups", "0", "--repeats", "1",
+        "--tested", str(checkpoint), "--tested-label", "Experiment",
+        "--baseline", str(checkpoint), "--baseline-label", "Control", "--output", str(output),
+    ]
+    save = pillow.Image.save
+
+    def fail_montage_save(image, path, *args, **kwargs):
+        if getattr(path, "name", None) == "comparison.png":
+            raise OSError("montage write failed")
+        return save(image, path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pillow.Image, "save", fail_montage_save)
+        with pytest.raises(OSError, match="montage write failed"):
+            benchmark.main(command)
+    assert not output.exists()
+    assert list(output.parent.iterdir()) == []
+
+    benchmark.main(command)
+    assert sorted(path.name for path in output.iterdir()) == ["comparison.png", "metrics.json", "test_000"]
+    assert sorted(path.name for path in output.parent.iterdir()) == ["output"]
+
+
+def test_report_preserves_previous_montages_if_a_later_page_fails(tmp_path):
+    pillow = pytest.importorskip("PIL.Image")
+    from benchmarks.python import lego_matched_evaluation as benchmark
+
+    first_view, last_view = tmp_path / "first", tmp_path / "last"
+    first_view.mkdir()
+    stats = {"psnr_db": 30, "foreground_psnr_db": None}
+    metrics_path = tmp_path / "metrics.json"
+    metrics_path.write_text(json.dumps({
+        "split": "test", "resolution": [2, 2], "display_scale": [0, 16],
+        "models": {role: {"label": role} for role in benchmark.ROLES},
+        "summary": {"tested": stats, "baseline": stats, "error": {"mean_delta_e": 1}},
+        "views": [{"view": view, "path": "first" if view < 8 else "last"} for view in range(9)],
+    }))
+
+    def write_panels(folder, color):
+        for name in ("tested.png", "baseline.png", "delta_e.png"):
+            pillow.new("RGB", (2, 2), color).save(folder / name)
+
+    write_panels(first_view, "red")
+    old_report = tmp_path / "comparison_01.png"
+    pillow.new("RGB", (2, 2), "blue").save(old_report)
+    original = old_report.read_bytes()
+    with pytest.raises(FileNotFoundError):
+        benchmark.main(["report", str(metrics_path)])
+    assert old_report.read_bytes() == original
+    assert {path.name for path in tmp_path.iterdir()} == {"comparison_01.png", "metrics.json", "first"}
+
+    last_view.mkdir()
+    write_panels(last_view, "red")
+    benchmark.main(["report", str(metrics_path)])
+    assert old_report.read_bytes() != original
+    with pillow.open(tmp_path / "comparison_02.png") as new_report:
+        assert new_report.getpixel((20, 99)) == (255, 0, 0)
 
 
 @pytest.mark.parametrize("with_octree", [True, False], ids=["octree-brick", "brick-brick"])

@@ -74,14 +74,17 @@ def camera_rays_from_blender(
     width: int,
     height: int,
     camera_angle_x: float,
+    image_aspect: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Generate rays, preserving the source image aspect if resized independently by axis."""
     c2w = np.asarray(transform_matrix, dtype=np.float32)
     origin = c2w[:3, 3]
     forward = -c2w[:3, 2]
     up = c2w[:3, 1]
     target = origin + forward
-    focal = 0.5 * float(width) / math.tan(0.5 * float(camera_angle_x))
-    intrinsics = svo.CameraIntrinsics(width, height, focal, focal, 0.5 * width, 0.5 * height)
+    focal_x = 0.5 * float(width) / math.tan(0.5 * float(camera_angle_x))
+    focal_y = focal_x if image_aspect is None else focal_x * (image_aspect * height / width)
+    intrinsics = svo.CameraIntrinsics(width, height, focal_x, focal_y, 0.5 * width, 0.5 * height)
     camera = svo.Camera.from_intrinsics(
         origin=origin,
         target=target,

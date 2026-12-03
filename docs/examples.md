@@ -77,8 +77,8 @@ save the final scene as a `.svo` file for the viewer or benchmarks.
 
 ## Matched-view Lego evaluation
 
-Compare two trained Blender/NeRF checkpoints with FP32 `sigma` and `color`
-payloads. The benchmark needs Pillow 10.1 or later. CUDA rendering requires
+Compare two trained Blender/NeRF checkpoints with finite FP32 `sigma` and
+`color` payloads. The benchmark needs Pillow 10.1 or later. CUDA rendering requires
 PyTorch with CUDA support. Octree CUDA rendering also requires a CUDA-enabled
 SVO build. Install the `bricks` extra when either scene uses BrickGrid.
 
@@ -106,11 +106,14 @@ D65 Delta E76 between the two clipped sRGB renders. The legend uses one fixed
 scale across the views and saturates at 16 by default (`--max-delta-e`).
 Each view directory includes full-size PNGs and an unclipped `delta_e.npy`.
 Use the `report` subcommand with `metrics.json` to regenerate the montage.
+Evaluation publishes the output directory after all images and metrics have
+been written.
 
 The JSON records checkpoint hashes, camera IDs, transforms and scene scale, render
 settings, raw timing samples, and per-view and aggregate metrics. PSNR uses
 the Blender reference composited over white and resampled to the render
-resolution. Opacity error uses the resampled reference alpha. Foreground PSNR
+resolution. Rays preserve the source camera field of view when resizing.
+Opacity error uses the resampled reference alpha. Foreground PSNR
 uses reference alpha above 0.5. Silhouette IoU applies the same threshold to
 rendered opacity and reference alpha. The summary averages per-view scores
 and takes the median of per-view median render times. Maximum pixel errors
